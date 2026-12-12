@@ -365,6 +365,19 @@ def build_flat_queue(
             "No <Job> found in template ESQ."
         )
 
+    # Standalone calibration inherits camera settings. Only the nightly
+    # executor has science values to fill the template's empty controls.
+    directory = job.find("FITSDirectory")
+    if directory is not None and not (directory.text or "").strip():
+        directory.text = str(PROBE_FLAT_DIR)
+
+    for vector in job.findall("./Properties/PropertyVector"):
+        for element in vector.findall("OneElement"):
+            if not (element.text or "").strip():
+                vector.remove(element)
+        if len(vector) == 0:
+            job.find("Properties").remove(vector)
+
     direct_child(
         job,
         "Exposure"

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SequenceQueue version="2.6">
+  <Job>
+    <Exposure>1</Exposure>
+    <Encoding>FITS</Encoding>
+    <Binning><X>1</X><Y>1</Y></Binning>
+    <Type>Flat</Type>
+    <Count>1</Count>
+    <Delay>0</Delay>
+    <TargetName>FlatCalibration</TargetName>
+    <FITSDirectory/>
+    <PlaceholderFormat>/FlatCalibration_%D</PlaceholderFormat>
+    <PlaceholderSuffix>1</PlaceholderSuffix>
+    <UploadMode>0</UploadMode>
+    <Properties>
+      <PropertyVector name="CCD_CONTROLS"><OneElement name="Gain"/></PropertyVector>
+      <PropertyVector name="CCD_OFFSET"><OneElement name="OFFSET"/></PropertyVector>
+    </Properties>
+    <Calibration>
+      <FlatDuration dark="false">
+        <Type>ADU</Type>
+        <Value>8192</Value>
+        <Tolerance>410</Tolerance>
+        <SkyFlat>false</SkyFlat>
+      </FlatDuration>
+    </Calibration>
+  </Job>
+</SequenceQueue>

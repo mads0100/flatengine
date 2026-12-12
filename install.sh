@@ -116,14 +116,12 @@ done
 template_src="${HOME}/.local/share/flatengine/templates/flat-calibration.esq"
 
 if [[ ! -f "${template_src}" ]]; then
-    # Development-tree fallback.
+    # Preserve legacy template migration.
     template_src="${HOME}/observatory-queues/flat-calibration.esq"
 fi
 
 if [[ ! -f "${template_src}" ]]; then
-    echo
-    echo "Could not locate flat-calibration.esq template."
-    exit 2
+    template_src="${SOURCE_DIR}/templates/flat-calibration.esq"
 fi
 
 template_dst="${TEMPLATE_DIR}/flat-calibration.esq"

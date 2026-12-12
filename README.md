@@ -61,7 +61,9 @@ Default installation layout:
     ~/.local/state/flatengine/
         queues/
 
-Existing configuration files are preserved during reinstall.
+The installer supplies a generic calibration template from the repository.
+An installed template takes precedence, followed by an existing
+`~/observatory-queues/flat-calibration.esq`. Reinstalling preserves configuration files.
 
 If `~/.local/bin` is not already on your PATH:
 
