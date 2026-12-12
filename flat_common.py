@@ -147,6 +147,29 @@ def is_light_frame(hdr):
     )
 
 
+def sensor_layout(hdr, height):
+    """Normalize spelling and phase without ever flipping image data."""
+    order = "".join(c for c in str(hdr.get("ROWORDER", "")).upper() if c not in " -_")
+    order = {"TOPTOBOTTOM": "TOPDOWN", "BOTTOMTOTOP": "BOTTOMUP"}.get(order, order)
+    pattern = str(hdr.get("BAYERPAT", "")).strip().upper()
+    phase = []
+    for key in ("XBAYROFF", "YBAYROFF"):
+        value = hdr.get(key, 0)
+        if str(value).strip() not in ("0", "1"):
+            raise RuntimeError(f"Unsupported CFA phase {key}={value}")
+        phase.append(int(value))
+    if not (order or pattern or any(phase)):
+        return {}
+    if pattern in ("RGGB", "BGGR", "GBRG", "GRBG"):
+        x, y = phase
+        if order == "BOTTOMUP" and height % 2 == 0:
+            y ^= 1
+        pattern = "".join(pattern[i ^ x ^ (y << 1)] for i in range(4))
+        return {"ROWORDER": order, "CFA": pattern}
+    # Unknown mosaics must agree literally, including any reported offsets.
+    return {"ROWORDER": order, "CFA": pattern, "phase": phase}
+
+
 def frame_geometry(hdr):
     """Match stored dimensions and camera settings. Never infer an origin."""
     values = {k: hdr.get(k) for k in (
@@ -161,6 +184,7 @@ def frame_geometry(hdr):
     origin = values["XORGSUBF"], values["YORGSUBF"]
     if origin != (None, None) and any(type(v) is not int or v < 0 for v in origin):
         raise RuntimeError("Incomplete or invalid subframe origin")
+    values.update(sensor_layout(hdr, values["NAXIS2"]))
     return values
 
 
