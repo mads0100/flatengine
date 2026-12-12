@@ -81,13 +81,14 @@ FlatEngine stores its main configuration in:
 
     ~/.config/flatengine/flat-config.json
 
-Important site-specific settings include the Ekos optical train and flat-panel device.
+After setup, add `ekos.optical_train` to the JSON if missing and verify
+`panel.device`. Use the exact names from your own profile.
 
 For example:
 
     "ekos": {
-      "optical_train": "Tak 106"
-    }
+      "optical_train": "My Imaging Train"
+    },
 
     "panel": {
       "device": "Flip Flat"
@@ -399,10 +400,36 @@ Typical workflow:
         ->
     imaging continues normally
         ->
-    shutdown queue runs flatengine nightly
+    shutdown queue runs the executable below
 
 If `SESSION` is absent, FlatEngine can fall back to `DATE-OBS`,
 but using the post-capture script is preferred.
+
+## Ekos Scheduler shutdown script
+
+Complete setup and panel calibration first. Run `flatengine doctor` and
+check `flatengine nightly --dry-run` as the same user who runs KStars.
+The default is the **latest session with lights**, which can be an earlier
+night if no new lights were acquired. Use `--session YYYYMMDD` for a fixed
+session.
+
+Save this file as `~/.local/bin/flatengine-nightly`:
+
+    #!/bin/sh
+    exec "$HOME/.local/bin/flatengine" nightly --yes
+
+Run `chmod +x "$HOME/.local/bin/flatengine-nightly"`. In the Scheduler
+shutdown queue, add a Script action and select the executable by its full
+path. The field takes a file, with no command-line arguments. The script
+inherits the Scheduler environment, so ensure Python, Astropy and the
+required utilities are available there. Put any profile export before
+`exec`. The `--yes` flag skips interactive confirmation and `exec` passes
+the command exit status to Scheduler.
+
+Use this action only when the equipment is safe for calibration, with
+Ekos and the required devices still connected. Allow enough time for the
+full sequence. Keep protective shutdown and weather actions independent
+of calibration success. The Capture post-capture hook only stamps frames.
 
 ## Session Handling
 
