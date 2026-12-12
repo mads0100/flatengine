@@ -52,11 +52,11 @@ def run(cmd, check=True):
 
 
 def indi_get(pattern):
-    return run(["indi_getprop", pattern], check=False)
+    return run(fc.indi_command("indi_getprop", pattern), check=False)
 
 
 def indi_set(expression):
-    return run(["indi_setprop", expression])
+    return run(fc.indi_command("indi_setprop", expression))
 
 
 KSTARS_DEST = None

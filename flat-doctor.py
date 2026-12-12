@@ -234,10 +234,7 @@ def main():
         import subprocess
 
         result = subprocess.run(
-            [
-                getprop,
-                "*.*.*",
-            ],
+            fc.indi_command(getprop, "*.*.*"),
             text=True,
             capture_output=True,
         )

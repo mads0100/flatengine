@@ -446,6 +446,12 @@ For older files without SESSION, FlatEngine derives the observing-night session 
 
 ## Configuration Overrides
 
+For a remote INDI server or a nonstandard port, set `INDI_HOST` and/or
+`INDI_PORT` in the environment that launches FlatEngine. Calibration,
+execution and `flatengine doctor` pass these settings to the INDI tools
+using `-h` and `-p`. Each unset or empty option keeps the tool's default.
+These settings do not change the Ekos connection profile.
+
 The shared path layer supports these environment variables:
 
     FLATENGINE_CONFIG_DIR

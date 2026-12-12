@@ -214,14 +214,14 @@ def dbus(method, *args):
 
 def indi_get(pattern):
     return run(
-        ["indi_getprop", pattern],
+        fc.indi_command("indi_getprop", pattern),
         check=False,
     )
 
 
 def indi_set(expression):
     return run(
-        ["indi_setprop", expression]
+        fc.indi_command("indi_setprop", expression)
     )
 
 

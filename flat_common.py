@@ -57,6 +57,18 @@ DARKFLAT_QUEUE = QUEUE_DIR / "darkflat-execute.esq"
 
 
 
+def indi_command(tool, argument):
+    """Pass only configured endpoint options, leaving other defaults to INDI."""
+    command = [tool]
+    host = os.environ.get("INDI_HOST")
+    port = os.environ.get("INDI_PORT")
+    if host:
+        command.extend(["-h", host])
+    if port:
+        command.extend(["-p", port])
+    return [*command, argument]
+
+
 def kstars_config_file():
     override = os.environ.get("FLATENGINE_KSTARSRC")
     if override:
