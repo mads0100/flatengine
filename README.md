@@ -81,8 +81,9 @@ FlatEngine stores its main configuration in:
 
     ~/.config/flatengine/flat-config.json
 
-After setup, add `ekos.optical_train` to the JSON if missing and verify
-`panel.device`. Use the exact names from your own profile.
+Enter the exact Ekos optical train and panel device names from your
+profile. Run setup again to change them. Planning and offline regression
+checks do not need a connected device.
 
 For example:
 

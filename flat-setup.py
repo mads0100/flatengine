@@ -280,6 +280,14 @@ def main():
     print("GENERAL")
     print("-" * 72)
 
+    ekos = config.setdefault("ekos", {})
+    ekos["optical_train"] = ask_text(
+        "Ekos optical train",
+        ekos.get("optical_train", ""),
+    )
+    if not ekos["optical_train"]:
+        print("Set the optical train before running calibration.")
+
     config["output"]["root"] = ask_text(
         "Calibration output root",
         config["output"]["root"],
