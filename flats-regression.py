@@ -78,13 +78,16 @@ def create_sessions(root):
             INSTRUME="Synthetic", GAIN=80, OFFSET=15,
             XBINNING=1, YBINNING=1, **rotation,
         ))
-        fits.PrimaryHDU(header=header).writeto(pictures / filename)
+        fits.PrimaryHDU(data=[[0, 0], [0, 0]], header=header).writeto(pictures / filename)
 
     for profile in ("R", "G", "B"):
         light(f"{profile}.fits", COMPLETED_SESSION, profile)
         group = output / COMPLETED_SESSION / profile
         group.mkdir(parents=True)
         (group / "manifest.json").write_text(json.dumps({
+            "geometry": {"NAXIS1": 2, "NAXIS2": 2, "XBINNING": 1, "YBINNING": 1,
+                         "XORGSUBF": None, "YORGSUBF": None,
+                         "INSTRUME": "Synthetic", "GAIN": 80, "OFFSET": 15},
             "status": "complete", "session": COMPLETED_SESSION, "profile": profile,
         }))
 

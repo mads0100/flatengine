@@ -94,6 +94,7 @@ def latest_light_session():
 
 
 def manifest_complete(
+    geometry,
     path,
     session,
     profile,
@@ -108,6 +109,12 @@ def manifest_complete(
         )
     except Exception:
         return False
+
+    if data.get("status") == "complete" and data.get("geometry") != geometry:
+        raise RuntimeError(
+            f"Missing or mismatched calibration geometry in {path}. "
+            "Review the previous calibration before explicitly forcing a new run."
+        )
 
     return (
         data.get("status") == "complete"
@@ -388,6 +395,7 @@ def main():
         if (
             not args.force
             and manifest_complete(
+                fc.frame_geometry(fits.getheader(lights[0])),
                 manifest,
                 session,
                 profile,

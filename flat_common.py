@@ -147,6 +147,29 @@ def is_light_frame(hdr):
     )
 
 
+def frame_geometry(hdr):
+    """Match stored dimensions and camera settings. Never infer an origin."""
+    values = {k: hdr.get(k) for k in (
+        "NAXIS1", "NAXIS2", "XBINNING", "YBINNING", "XORGSUBF", "YORGSUBF",
+        "INSTRUME", "GAIN", "OFFSET",
+    )}
+    for k in ("NAXIS1", "NAXIS2", "XBINNING", "YBINNING"):
+        if k.endswith("BINNING") and k not in hdr:
+            values[k] = 1
+        if type(values[k]) is not int or values[k] <= 0:
+            raise RuntimeError(f"Invalid or missing frame geometry: {k}")
+    origin = values["XORGSUBF"], values["YORGSUBF"]
+    if origin != (None, None) and any(type(v) is not int or v < 0 for v in origin):
+        raise RuntimeError("Incomplete or invalid subframe origin")
+    return values
+
+
+def require_geometry(hdr, expected):
+    actual = frame_geometry(hdr)
+    if actual != expected:
+        raise RuntimeError(f"Frame geometry mismatch: {actual}, expected {expected}")
+
+
 def flat_group_key(
     hdr,
     use_rotsteps=True,
@@ -226,6 +249,7 @@ def find_session_groups(
     use_rotsteps=True,
 ):
     groups = defaultdict(list)
+    geometries = {}
 
     for path, hdr, _ in find_light_frames(
         pictures,
@@ -236,6 +260,8 @@ def find_session_groups(
             use_rotsteps=use_rotsteps,
         )
 
+        expected = geometries.setdefault(key, frame_geometry(hdr))
+        require_geometry(hdr, expected)
         groups[key].append(path)
 
     return groups

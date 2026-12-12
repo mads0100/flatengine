@@ -845,6 +845,29 @@ def build_group_root(
     return group_root
 
 
+def apply_frame(job, geometry):
+    # Ekos expects unbinned CCD_FRAME coordinates. Never infer a missing origin.
+    width = geometry["NAXIS1"] * geometry["XBINNING"]
+    height = geometry["NAXIS2"] * geometry["YBINNING"]
+    x, y = geometry["XORGSUBF"], geometry["YORGSUBF"]
+    frame = job.find("Frame")
+    if frame is not None:
+        try:
+            fx, fy, fw, fh = (int(frame.findtext(tag)) for tag in "XYWH")
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Invalid template Frame") from exc
+        if (fw, fh) != (width, height) or min(fx, fy) < 0:
+            raise RuntimeError("Template Frame does not match science geometry")
+        if x is not None and (fx, fy) != (x, y):
+            raise RuntimeError("Template origin does not match science geometry")
+    elif x is not None:
+        frame = ET.SubElement(job, "Frame")
+        for tag, value in zip("XYWH", (x, y, width, height)):
+            ET.SubElement(frame, tag).text = str(value)
+    if x is None:
+        print("WARNING: science ROI origin unavailable. Only dimensions and binning can be verified.")
+
+
 def apply_common_job_settings(
     job,
     gain,
@@ -882,6 +905,7 @@ def build_probe_queue(
     rotsteps,
     profile_data,
     config,
+    geometry,
 ):
     tree = ET.parse(TEMPLATE)
     root = tree.getroot()
@@ -896,6 +920,7 @@ def build_probe_queue(
     if target_name is not None:
         target_name.text = "FlatCalibration"
 
+    apply_frame(job, geometry)
     apply_common_job_settings(
         job,
         gain,
@@ -965,6 +990,7 @@ def build_production_flat_queue(
     rotsteps,
     exposure,
     config,
+    geometry,
 ):
     tree = ET.parse(TEMPLATE)
     root = tree.getroot()
@@ -981,6 +1007,7 @@ def build_production_flat_queue(
     if target_name is not None:
         target_name.text = "FlatCalibration"
 
+    apply_frame(job, geometry)
     apply_common_job_settings(
         job,
         gain,
@@ -1040,6 +1067,7 @@ def build_darkflat_queue(
     rotsteps,
     exposure,
     config,
+    geometry,
 ):
     tree = ET.parse(TEMPLATE)
     root = tree.getroot()
@@ -1059,6 +1087,7 @@ def build_darkflat_queue(
     if target_name is not None:
         target_name.text = "FlatCalibration"
 
+    apply_frame(job, geometry)
     apply_common_job_settings(
         job,
         gain,
@@ -1162,6 +1191,7 @@ def wait_for_completion(timeout=1800):
 
 
 def read_probe_result(
+    geometry,
     probe_dir,
     started,
     profile,
@@ -1204,6 +1234,7 @@ def read_probe_result(
     ) as hdul:
         hdr = hdul[0].header
 
+        fc.require_geometry(hdr, geometry)
         actual_filter = hdr.get("FILTER")
         exposure = hdr.get("EXPTIME")
 
@@ -1260,6 +1291,7 @@ def read_probe_result(
 
 
 def write_run_manifest(
+    geometry,
     group_root,
     session,
     profile,
@@ -1275,6 +1307,7 @@ def write_run_manifest(
     darkflat_files,
 ):
     manifest = {
+        "geometry": geometry,
         "session": session,
         "profile": profile,
         "camera": camera,
@@ -1318,6 +1351,7 @@ def write_run_manifest(
 
 
 def verify_new_darkflats(
+    geometry,
     dark_dir,
     count,
     started,
@@ -1351,6 +1385,7 @@ def verify_new_darkflats(
         ) as hdul:
             hdr = hdul[0].header
 
+            fc.require_geometry(hdr, geometry)
             imagetype = str(
                 hdr.get("IMAGETYP", "")
             )
@@ -1423,6 +1458,7 @@ def verify_new_darkflats(
 
 
 def verify_new_flats(
+    geometry,
     flat_dir,
     profile,
     count,
@@ -1448,6 +1484,7 @@ def verify_new_flats(
             path,
             memmap=False
         ) as hdul:
+            fc.require_geometry(hdul[0].header, geometry)
             actual = hdul[0].header.get(
                 "FILTER"
             )
@@ -1617,6 +1654,7 @@ def main():
         )
 
     key, lights = matches[0]
+    geometry = fc.frame_geometry(fits.getheader(lights[0]))
 
     (
         profile,
@@ -1676,6 +1714,7 @@ def main():
     print()
 
     probe_dir = build_probe_queue(
+        geometry=geometry,
         session=args.session,
         profile=profile,
         gain=gain,
@@ -1770,6 +1809,7 @@ def main():
 
         probe_file, exposure = (
             read_probe_result(
+                geometry,
                 probe_dir,
                 probe_started,
                 profile,
@@ -1777,39 +1817,34 @@ def main():
             )
         )
 
-    finally:
-        # Leave the panel on only long enough to transition
-        # into the production-flat phase below.
-        pass
+        # ------------------------------------------------------------
+        # Phase 2: production flats at FIXED probe exposure
+        # ------------------------------------------------------------
 
-    # ------------------------------------------------------------
-    # Phase 2: production flats at FIXED probe exposure
-    # ------------------------------------------------------------
+        flat_dir = build_production_flat_queue(
+            geometry=geometry,
+            session=args.session,
+            profile=profile,
+            gain=gain,
+            offset=offset,
+            xbin=xbin,
+            ybin=ybin,
+            rotsteps=rotsteps,
+            exposure=exposure,
+            config=config,
+        )
 
-    flat_dir = build_production_flat_queue(
-        session=args.session,
-        profile=profile,
-        gain=gain,
-        offset=offset,
-        xbin=xbin,
-        ybin=ybin,
-        rotsteps=rotsteps,
-        exposure=exposure,
-        config=config,
-    )
+        print()
+        print("=" * 72)
+        print("PHASE 2: FIXED-EXPOSURE FLATS")
+        print("=" * 72)
+        print(
+            f"Exposure: {exposure:.7f} s"
+        )
+        print(
+            f"Output:   {flat_dir}"
+        )
 
-    print()
-    print("=" * 72)
-    print("PHASE 2: FIXED-EXPOSURE FLATS")
-    print("=" * 72)
-    print(
-        f"Exposure: {exposure:.7f} s"
-    )
-    print(
-        f"Output:   {flat_dir}"
-    )
-
-    try:
         load_queue(
             EXEC_QUEUE,
             "FlatProduction",
@@ -1829,6 +1864,7 @@ def main():
         wait_for_completion()
 
         flat_files = verify_new_flats(
+            geometry,
             flat_dir,
             profile,
             config["frames"][
@@ -1852,6 +1888,7 @@ def main():
         True
     ):
         dark_dir = build_darkflat_queue(
+            geometry=geometry,
             session=args.session,
             profile=profile,
             gain=gain,
@@ -1896,6 +1933,7 @@ def main():
         wait_for_completion()
 
         darkflat_files = verify_new_darkflats(
+            geometry,
             dark_dir,
             config["frames"][
                 "flats_per_group"
@@ -1913,6 +1951,7 @@ def main():
     )
 
     write_run_manifest(
+        geometry=geometry,
         group_root=group_root,
         session=args.session,
         profile=profile,

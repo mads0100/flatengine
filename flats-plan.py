@@ -265,6 +265,7 @@ def main():
     lights = sessions[selected_session]
 
     groups = defaultdict(list)
+    geometries = {}
 
     rotsteps_present = 0
 
@@ -282,6 +283,8 @@ def main():
         if key[6] is not None:
             rotsteps_present += 1
 
+        expected = geometries.setdefault(key, fc.frame_geometry(hdr))
+        fc.require_geometry(hdr, expected)
         groups[key].append(path)
 
     print()
