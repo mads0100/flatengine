@@ -110,6 +110,9 @@ def manifest_complete(
     except Exception:
         return False
 
+    if data.get("status") == "complete" and data.get("edge_check") != 1:
+        raise RuntimeError(f"No edge validation recorded in {path}. Review existing files.")
+
     if data.get("status") == "complete" and data.get("geometry") != geometry:
         raise RuntimeError(
             f"Missing or mismatched calibration geometry in {path}. "

@@ -598,6 +598,7 @@ def verify_probe_filter(
         probe_file,
         memmap=False
     ) as hdul:
+        fc.require_clean_edges(hdul[0])
         actual_filter = hdul[0].header.get(
             "FILTER"
         )

@@ -88,7 +88,7 @@ def create_sessions(root):
             "geometry": {"NAXIS1": 2, "NAXIS2": 2, "XBINNING": 1, "YBINNING": 1,
                          "XORGSUBF": None, "YORGSUBF": None,
                          "INSTRUME": "Synthetic", "GAIN": 80, "OFFSET": 15},
-            "status": "complete", "session": COMPLETED_SESSION, "profile": profile,
+            "edge_check": 1, "status": "complete", "session": COMPLETED_SESSION, "profile": profile,
         }))
 
     light("minus4.fits", ROT_SESSION, "L-eNh", ROTSTEPS=-4.0, ROTATANG=0.0)

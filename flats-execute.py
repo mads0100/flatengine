@@ -1242,6 +1242,7 @@ def read_probe_result(
         hdr = hdul[0].header
 
         fc.require_geometry(hdr, geometry)
+        fc.require_clean_edges(hdul[0])
         actual_filter = hdr.get("FILTER")
         exposure = hdr.get("EXPTIME")
 
@@ -1314,6 +1315,7 @@ def write_run_manifest(
     darkflat_files,
 ):
     manifest = {
+        "edge_check": 1,
         "geometry": geometry,
         "session": session,
         "profile": profile,
@@ -1391,6 +1393,7 @@ def verify_new_darkflats(
             hdr = hdul[0].header
 
             fc.require_geometry(hdr, geometry)
+            fc.require_clean_edges(hdul[0])
             imagetype = str(
                 hdr.get("IMAGETYP", "")
             )
@@ -1490,6 +1493,7 @@ def verify_new_flats(
             memmap=False
         ) as hdul:
             fc.require_geometry(hdul[0].header, geometry)
+            fc.require_clean_edges(hdul[0])
             actual = hdul[0].header.get(
                 "FILTER"
             )

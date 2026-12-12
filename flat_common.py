@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import math
 
+import numpy as np
 from astropy.io import fits
 
 import os
@@ -117,6 +118,43 @@ def session_from_header(hdr):
         return None
 
     return observing_session_id(date_obs)
+
+
+def require_clean_edges(hdu):
+    """Reject abrupt clipping at either edge of a 2-D calibration frame."""
+    if len(hdu.shape) != 2:
+        raise RuntimeError("Cannot verify edges of a non-2D calibration frame")
+    height, width = hdu.shape
+    depth = min(8, height // 4)
+    if depth < 2 or width < 8:
+        raise RuntimeError("Calibration image too small to verify edges")
+
+    failed = []
+    for start in (0, height - 2 * depth):
+        block = hdu.section[start:start + 2 * depth, :].astype(float)
+        if not np.isfinite(block).all():
+            raise RuntimeError("Non-finite edge data")
+        edge, reference = np.split(block, 2)
+        if start:
+            reference, edge = edge, reference
+        for i, row in enumerate(edge):
+            y = start + i + (depth if start else 0)
+            # Compare like Bayer rows. Avoid using a hot pixel as the scale.
+            interior = reference[(i + depth) % 2::2]
+            center, high = np.percentile(interior, (50, 99))
+            margin = max(8.0, abs(high) * 0.01)
+            level = np.median(row)
+            plateau = np.mean(row == level) >= 0.99
+            if (plateau and level > high + margin) or (
+                center > margin and level <= center * 0.01
+                and np.mean(row <= center * 0.2) >= 0.99
+            ):
+                failed.append(y + 1)
+    if failed:
+        raise RuntimeError(
+            "Suspect edge rows "
+            f"(one-based FITS order): {sorted(failed)}"
+        )
 
 
 def profile_from_header(hdr):
