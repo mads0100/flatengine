@@ -359,7 +359,9 @@ The regression suite checks:
 - planner ROTSTEPS handling
 - cleanup of synthetic test data
 
-Regression tests do not move hardware.
+The suite creates synthetic FITS headers and completion manifests in a
+temporary directory. It needs no observing history, configured equipment
+or existing calibration files. Cleanup removes only that temporary directory.
 
 ## Useful Commands
 

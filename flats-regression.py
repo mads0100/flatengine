@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 
 from pathlib import Path
-import shutil
+import json
+import os
+import runpy
 import subprocess
 import sys
+import tempfile
 
 from astropy.io import fits
-
-import flat_common as fc
 
 
 ROOT = Path(__file__).resolve().parent
@@ -16,15 +17,8 @@ PLAN = ROOT / "flats-plan.py"
 EXEC = ROOT / "flats-execute.py"
 NIGHTLY = ROOT / "flats-nightly.py"
 
-PICTURES = fc.PICTURES
-
-REAL_SESSION = "20261003"
+COMPLETED_SESSION = "20261003"
 ROT_SESSION = "20990101"
-
-TEST_ROOT = (
-    PICTURES
-    / "ROTSTEPS-Regression"
-)
 
 
 def run(cmd, expect=0):
@@ -62,133 +56,40 @@ def require(text, needle, label):
     print(f"PASS: {label}")
 
 
-def find_source_light():
-    candidates = []
-
-    for path in PICTURES.rglob("*.fits"):
-        if TEST_ROOT in path.parents:
-            continue
-
-        try:
-            with fits.open(
-                path,
-                memmap=False
-            ) as hdul:
-                hdr = hdul[0].header
-        except Exception:
-            continue
-
-        imagetype = str(
-            hdr.get("IMAGETYP", "")
-        ).lower()
-
-        filt = str(
-            hdr.get("FILTER", "")
-        )
-
-        if (
-            "light" in imagetype
-            and filt == "L-eNh"
-        ):
-            candidates.append(path)
-
-    if not candidates:
-        raise RuntimeError(
-            "Could not find an existing L-eNh "
-            "light frame for regression cloning."
-        )
-
-    return sorted(candidates)[0]
-
-
-def create_rotsteps_test():
-    if TEST_ROOT.exists():
-        shutil.rmtree(TEST_ROOT)
-
-    TEST_ROOT.mkdir(
-        parents=True,
-        exist_ok=True,
+def create_sessions(root):
+    pictures = root / "Pictures"
+    pictures.mkdir()
+    config = root / "config"
+    config.mkdir()
+    os.environ.update(
+        FLATENGINE_PICTURES=str(pictures),
+        FLATENGINE_CONFIG_DIR=str(config),
+        FLATENGINE_STATE_DIR=str(root / "state"),
+        PYTHONPYCACHEPREFIX=str(root / "cache"),
     )
+    defaults = runpy.run_path(str(ROOT / "flat-setup.py"))["DEFAULTS"]
+    output = root / "Calibration"
+    defaults["output"]["root"] = str(output)
+    (config / "flat-config.json").write_text(json.dumps(defaults))
 
-    source = find_source_light()
+    def light(filename, session, profile, **rotation):
+        header = fits.Header(dict(
+            SESSION=session, IMAGETYP="Light Frame", FILTER=profile,
+            INSTRUME="Synthetic", GAIN=80, OFFSET=15,
+            XBINNING=1, YBINNING=1, **rotation,
+        ))
+        fits.PrimaryHDU(header=header).writeto(pictures / filename)
 
-    print()
-    print(
-        f"Using regression source light: {source}"
-    )
+    for profile in ("R", "G", "B"):
+        light(f"{profile}.fits", COMPLETED_SESSION, profile)
+        group = output / COMPLETED_SESSION / profile
+        group.mkdir(parents=True)
+        (group / "manifest.json").write_text(json.dumps({
+            "status": "complete", "session": COMPLETED_SESSION, "profile": profile,
+        }))
 
-    cases = [
-        (
-            "rot_minus4.fits",
-            -4.0,
-            0.0,
-        ),
-        (
-            "rot_250.fits",
-            250.0,
-            359.822064,
-        ),
-    ]
-
-    for (
-        name,
-        rotsteps,
-        rotatang,
-    ) in cases:
-        dst = TEST_ROOT / name
-
-        shutil.copy2(
-            source,
-            dst,
-        )
-
-        with fits.open(
-            dst,
-            mode="update",
-            memmap=False
-        ) as hdul:
-            hdr = hdul[0].header
-
-            hdr["SESSION"] = (
-                ROT_SESSION,
-                "Synthetic regression session",
-            )
-
-            hdr["FILTER"] = "L-eNh"
-
-            hdr["ROTSTEPS"] = (
-                rotsteps,
-                "Synthetic absolute rotator position",
-            )
-
-            hdr["ROTATANG"] = (
-                rotatang,
-                "Synthetic rotator angle",
-            )
-
-            hdul.flush()
-
-        print(
-            f"Created {dst.name}: "
-            f"ROTSTEPS={rotsteps}, "
-            f"ROTATANG={rotatang}"
-        )
-
-
-def cleanup_rotsteps_test():
-    if TEST_ROOT.exists():
-        shutil.rmtree(TEST_ROOT)
-
-    calibration_root = (
-        PICTURES
-        / "Calibration"
-        / ROT_SESSION
-    )
-
-    if calibration_root.exists():
-        shutil.rmtree(
-            calibration_root
-        )
+    light("minus4.fits", ROT_SESSION, "L-eNh", ROTSTEPS=-4.0, ROTATANG=0.0)
+    light("250.fits", ROT_SESSION, "L-eNh", ROTSTEPS=250.0, ROTATANG=359.822064)
 
 
 def main():
@@ -196,7 +97,8 @@ def main():
     print("FLAT ENGINE REGRESSION")
     print("=" * 72)
 
-    try:
+    with tempfile.TemporaryDirectory(prefix="flatengine-") as tmp:
+        create_sessions(Path(tmp))
         # ----------------------------------------------------
         # 1. Syntax checks
         # ----------------------------------------------------
@@ -217,7 +119,7 @@ def main():
         out = run([
             NIGHTLY,
             "--session",
-            REAL_SESSION,
+            COMPLETED_SESSION,
             "--dry-run",
         ])
 
@@ -239,12 +141,12 @@ def main():
         out = run([
             PLAN,
             "--session",
-            REAL_SESSION,
+            COMPLETED_SESSION,
         ])
 
         require(
             out,
-            f"Session: {REAL_SESSION}",
+            f"Session: {COMPLETED_SESSION}",
             "planner honors explicit session",
         )
 
@@ -271,8 +173,6 @@ def main():
         # ----------------------------------------------------
         # 5. Self-contained ROTSTEPS regression session
         # ----------------------------------------------------
-        create_rotsteps_test()
-
         out = run([
             NIGHTLY,
             "--session",
@@ -327,9 +227,6 @@ def main():
             "ROTSTEPS:     250.0",
             "planner prints positive rotation",
         )
-
-    finally:
-        cleanup_rotsteps_test()
 
     print()
     print("=" * 72)
