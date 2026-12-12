@@ -2,9 +2,14 @@
 
 FlatEngine automates nightly astrophotography flat-field calibration around KStars/Ekos and INDI.
 
-It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then creates matching flats and dark-flats using an automated flat panel.
+It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then captures flats and dark-flats using an automated flat panel.
 
-It is designed to be safe, repeatable, and idempotent.
+## Known Limitations
+
+- **ROI and subframe calibration.** Equal image dimensions can describe different areas of a sensor. When science FITS headers lack reliable sensor-origin metadata (`XORGSUBF` and `YORGSUBF`), FlatEngine cannot independently establish that a calibration frame covers the same pixels. Supply and verify a calibration template with an explicit Ekos `Frame` (`X`, `Y`, `W`, `H` in unbinned pixels). Check the applied camera frame and binning against the science setup. The generic template alone cannot establish a missing origin. If the original region is unknown, compatibility remains unverified.
+- **Mixed geometries.** FlatEngine rejects incompatible geometries within a calibration group. Separate the science sets before running calibration and use distinct output destinations.
+- **Edge-row checks.** These checks flag certain abnormal pixel patterns. A passing frame can still contain sensor defects, light leaks, gradients or clipping. Inspect calibration frames before using them.
+- **Historical completion manifests.** Older manifests without geometry or edge-validation metadata require review before reuse. Preserve the original files and compare them with the science setup. FlatEngine protects existing calibration products by refusing to write into an occupied group or replace an existing manifest. To reacquire, select a fresh calibration output root and run one writer at a time.
 
 ## Features
 
