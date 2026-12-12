@@ -824,6 +824,13 @@ def set_manual_flat_duration(
     type_node.text = "Manual"
 
 
+def require_unused_group(root):
+    if root.is_symlink() or (root.exists() and any(
+        item.is_symlink() or not item.is_dir() for item in root.rglob("*")
+    )):
+        raise RuntimeError(f"Existing calibration data in {root}. Use a fresh output root.")
+
+
 def build_group_root(
     config,
     session,
@@ -1336,14 +1343,12 @@ def write_run_manifest(
         / "manifest.json"
     )
 
-    manifest_path.write_text(
-        json.dumps(
-            manifest,
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
-    )
+    try:
+        with manifest_path.open("x") as stream:
+            json.dump(manifest, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except FileExistsError as exc:
+        raise RuntimeError(f"Refusing to replace {manifest_path}") from exc
 
     print(
         f"Manifest written: {manifest_path}"
@@ -1712,6 +1717,9 @@ def main():
         f"{config['frames']['flats_per_group']}"
     )
     print()
+
+    if not args.rotator_only:
+        require_unused_group(build_group_root(config, args.session, profile, rotsteps))
 
     probe_dir = build_probe_queue(
         geometry=geometry,

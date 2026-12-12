@@ -113,7 +113,7 @@ def manifest_complete(
     if data.get("status") == "complete" and data.get("geometry") != geometry:
         raise RuntimeError(
             f"Missing or mismatched calibration geometry in {path}. "
-            "Review the previous calibration before explicitly forcing a new run."
+            "Review previous products and use a fresh output root."
         )
 
     return (
@@ -301,8 +301,8 @@ def main():
         "--force",
         action="store_true",
         help=(
-            "Run groups even if a complete "
-            "manifest already exists."
+            "Ignore completion records. Existing data still requires a fresh "
+            "output root."
         ),
     )
 
