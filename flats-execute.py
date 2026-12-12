@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 import argparse
 import json
+import math
+import os
 import subprocess
 import sys
 import time
@@ -227,20 +229,14 @@ def get_kstars_rotator_threshold():
     """
     Return the effective KStars rotator tolerance in arcminutes.
 
-    If the user has overridden AstrometryRotatorThreshold in
-    ~/.config/kstarsrc, use that value.
-
-    Otherwise use KStars' compiled default of 30 arcminutes.
+    Read AstrometryRotatorThreshold from the selected KStars profile.
     """
-    kstarsrc = (
-        Path.home()
-        / ".config"
-        / "kstarsrc"
-    )
+    kstarsrc = fc.kstars_config_file()
+    explicit = bool(os.environ.get("FLATENGINE_KSTARSRC"))
 
     default_arcmin = 30.0
 
-    if kstarsrc.exists():
+    if explicit or kstarsrc.exists():
         try:
             for raw_line in kstarsrc.read_text().splitlines():
                 line = raw_line.strip()
@@ -258,6 +254,8 @@ def get_kstars_rotator_threshold():
                 arcmin = float(
                     value.strip()
                 )
+                if explicit and (not math.isfinite(arcmin) or arcmin < 0):
+                    raise ValueError("expected a finite, non-negative tolerance")
 
                 return (
                     arcmin,
@@ -267,8 +265,11 @@ def get_kstars_rotator_threshold():
         except (
             OSError,
             ValueError,
-        ):
-            pass
+        ) as exc:
+            if explicit:
+                raise RuntimeError(
+                    f"Cannot read KStars rotator tolerance from {kstarsrc}: {exc}"
+                ) from exc
 
     return (
         default_arcmin,
@@ -366,6 +367,9 @@ def move_rotator_to_light_state(
             "ROTSTEPS unavailable; rotator move skipped."
         )
         return
+
+    if rotatang is not None:
+        threshold_arcmin, source = get_kstars_rotator_threshold()
 
     device = get_active_rotator(camera)
 
@@ -477,10 +481,6 @@ def move_rotator_to_light_state(
             f"Device: {device}\n"
             "Cannot verify ROTATANG."
         )
-
-    threshold_arcmin, source = (
-        get_kstars_rotator_threshold()
-    )
 
     threshold_deg = (
         threshold_arcmin / 60.0

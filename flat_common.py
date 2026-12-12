@@ -57,6 +57,17 @@ DARKFLAT_QUEUE = QUEUE_DIR / "darkflat-execute.esq"
 
 
 
+def kstars_config_file():
+    override = os.environ.get("FLATENGINE_KSTARSRC")
+    if override:
+        return Path(override).expanduser()
+
+    base = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    return base / "kstarsrc"
+
+
 def observing_session_id(date_obs):
     """
     Convert DATE-OBS into the observing-night ID.

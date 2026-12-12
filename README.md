@@ -227,9 +227,17 @@ FlatEngine reads the KStars setting:
 
     AstrometryRotatorThreshold
 
-from:
+from the first applicable location:
 
-    ~/.config/kstarsrc
+1. `FLATENGINE_KSTARSRC` selects an exact file, for example
+   `export FLATENGINE_KSTARSRC="$HOME/profiles/imaging/kstarsrc"`.
+   An unreadable file or invalid numeric setting stops angular verification
+   before the rotator move.
+2. An absolute `XDG_CONFIG_HOME` selects `$XDG_CONFIG_HOME/kstarsrc`.
+3. Otherwise the standard location is `~/.config/kstarsrc`.
+
+Set the override in the process launching FlatEngine, including any Scheduler
+script. This setting only selects the KStars file for reading.
 
 If no user override exists, FlatEngine uses the KStars default of 30 arcminutes.
 
