@@ -47,6 +47,8 @@ The installer checks these automatically.
 
 ## Installation
 
+**StellarMate OS 2.x (beta; not yet tested on StellarMate or other third-party systems):** see the [StellarMate beta installation and Ekos configuration guide](docs/STELLARMATE-BETA.md) for dependency setup, supervised calibration, known limitations, and compatibility reporting. Unattended Scheduler integration is not yet qualified.
+
 From the FlatEngine source directory:
 
     ./install.sh
