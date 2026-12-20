@@ -427,6 +427,12 @@ def main():
         panel = config["panel"]
         panel.pop("device", None)
         panel["target_adu"] = ask_int("Target median in stored FITS ADU", panel.get("target_adu", 30000), 1)
+        panel["dark_max_adu"] = ask_float(
+            "Maximum covered-frame tile median in stored ADU (measure first, 0 disables assisted runs)",
+            panel.get("dark_max_adu", 0), minimum=0)
+        panel["temperature_tolerance_c"] = ask_float(
+            "Maximum flat and dark-flat sensor temperature spread in C",
+            panel.get("temperature_tolerance_c", 1.0), minimum=0)
         panel["filter_wheel"] = ask_text(
             "Wheel (auto uses Capture, - for manual/no wheel)",
             panel.get("filter_wheel", "auto") or "-",

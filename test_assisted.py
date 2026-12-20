@@ -25,7 +25,7 @@ class AssistedTests(unittest.TestCase):
         self.session = "20261220"
         self.config = runpy.run_path(str(ROOT / "flat-setup.py"))["DEFAULTS"]
         self.config.update(ekos={"optical_train": "Example"})
-        self.config["panel"] = {"mode": "manual", "filter_wheel": "Wheel", "target_adu": 10000}
+        self.config["panel"] = {"mode": "manual", "filter_wheel": "Wheel", "target_adu": 10000, "dark_max_adu": 250}
         self.config["frames"]["flats_per_group"] = 2
         self.config["output"]["root"] = str(self.root / "output")
         self.ex = runpy.run_path(str(ROOT / "flats-nightly.py"))["load_executor"]()
@@ -48,6 +48,8 @@ class AssistedTests(unittest.TestCase):
         self.level = [40000, 5000]
         self.interrupt = False
         self.bad = {}
+        self.temps = {}
+        self.leak = False
         self.shift = 0
         for name in ("R", "G"):
             self.image(self.root / (name + ".fits"), name, "Light", 120, 1000)
@@ -59,8 +61,13 @@ class AssistedTests(unittest.TestCase):
                                   YORGSUBF=2, IMAGETYP=kind + " Frame", EXPTIME=seconds))
         if self.steps is not None:
             header["ROTSTEPS"] = self.steps
+        if kind in self.temps:
+            header["CCD-TEMP"] = self.temps[kind]
         header.update(self.bad)
-        fits.writeto(path, np.full((16, 16), level, dtype=np.uint16), header)
+        pixels = np.full((16, 16), level, dtype=np.uint16)
+        if self.leak and kind == "Dark":
+            pixels[4:10, 4:10] = 1200
+        fits.writeto(path, pixels, header)
 
     def inventory(self, cmd):
         if cmd[0] == "gdbus":
@@ -317,9 +324,82 @@ class AssistedTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "clearance"):
             self.execute()
         self.assertFalse(self.calls)
-        self.ex.move_rotator_to_light_state = lambda camera, steps, angle: setattr(self, "steps", steps)
+        moves = []
+        def move(camera, steps, angle):
+            moves.append(steps)
+            self.steps = steps
+        self.ex.move_rotator_to_light_state = move
         self.execute()
+        self.assertEqual(len(moves), 2)
         self.assertEqual({m["rotsteps"] for m in self.manifests()}, {1, 2})
+
+    def test_local_leak(self):
+        self.leak = True
+        with self.assertRaisesRegex(RuntimeError, "contamination"):
+            self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_blackout_bright_dark(self):
+        self.config["panel"].update(blackout_filter="Opaque", dark_max_adu=180)
+        with self.assertRaisesRegex(RuntimeError, "contamination"):
+            self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_cap_bright_dark(self):
+        self.extra = "Cap.CAP_PARK.PARK=On"
+        self.config["panel"]["dark_max_adu"] = 180
+        with patch("flat_assisted.time.sleep"), self.assertRaisesRegex(RuntimeError, "contamination"):
+            self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_live_temperature_only(self):
+        self.extra = "Camera.CCD_TEMPERATURE.CCD_TEMPERATURE_VALUE=-10"
+        def telemetry(key):
+            if key.endswith("CCD_TEMPERATURE._STATE"):
+                return key + "=Ok"
+            if key.endswith("CCD_TEMPERATURE_VALUE"):
+                return key + ("=-7" if any(k == "Dark" for k, _, _ in self.calls) else "=-10")
+            return self.read(key)
+        self.ex.indi_get = telemetry
+        with self.assertRaisesRegex(RuntimeError, "temperature"):
+            self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_slot_readback_after_move(self):
+        missing = []
+        def read(key):
+            if self.writes and not missing and key.endswith("FILTER_SLOT._STATE"):
+                missing.append(key)
+                return ""
+            value = self.read(key)
+            return value + "\n" + value
+        self.ex.indi_get = read
+        with patch("flat_assisted.time.sleep"):
+            self.execute()
+        self.assertTrue(missing)
+        self.assertEqual(len(self.manifests()), 2)
+        self.assertTrue(all(a != b for a, b in zip(self.writes, self.writes[1:])))
+
+    def test_conflicting_slots(self):
+        self.ex.indi_get = lambda k: (self.read(k) + "\nWheel.FILTER_NAME.FILTER_SLOT_NAME_1=Green"
+                                      if k.endswith("FILTER_NAME.*") else self.read(k))
+        with self.assertRaisesRegex(RuntimeError, "Conflicting"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_temperature(self):
+        self.temps = {"Flat": -10, "Dark": -8}
+        with self.assertRaisesRegex(RuntimeError, "temperature"):
+            self.execute()
+        self.assertFalse(self.manifests())
+        self.temps["Dark"] = -9
+        self.execute()
+        self.assertEqual(len(self.manifests()), 2)
+
+    def test_missing_dark_temperature(self):
+        self.temps = {"Flat": -10}
+        with self.assertRaisesRegex(RuntimeError, "temperature"):
+            self.execute()
 
     def test_actual_duration(self):
         self.shift = 0.001

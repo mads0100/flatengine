@@ -45,6 +45,10 @@ def digest(path):
     return h.hexdigest()
 
 
+class MissingReadback(RuntimeError):
+    """INDI returned no matching element."""
+
+
 class ManualIllumination:
     """Illumination providers own setup, probe limits and teardown only."""
 
@@ -87,6 +91,10 @@ class Assisted:
         self.angles = {}
         require("target_adu" in panel, "Run flatengine setup to configure assisted ADU")
         self.target = float(config["panel"]["target_adu"])
+        self.dark_limit = float(panel.get("dark_max_adu", 0))
+        self.temp_limit = float(panel.get("temperature_tolerance_c", 1.0))
+        require(0 < self.dark_limit < self.target and 0 <= self.temp_limit < math.inf,
+                "Run setup with a measured dark_max_adu below the flat target and a temperature tolerance")
         self.tolerance = config["flat_target"]["tolerance_fraction"]
         policy = config["exposure_policy"]
         self.low = float(policy["minimum_seconds"])
@@ -102,7 +110,9 @@ class Assisted:
     def read(self, name):
         lines = self.ex.indi_get(name).splitlines()
         values = [x[len(name)+1:].strip() for x in lines if x.startswith(name + "=")]
-        require(len(values) == 1, f"Cannot verify {name}")
+        if not values:
+            raise MissingReadback(f"Cannot verify {name}")
+        require(len(set(values)) == 1, f"Cannot verify {name}")
         return values[0]
 
     def idle(self):
@@ -149,6 +159,7 @@ class Assisted:
         for device in {wheel, cap, rotator, self.camera} - {"", None}:
             require(not any(c in device for c in "*?[]=\n"), "Invalid INDI device name")
             require(self.read(device + ".CONNECTION.CONNECT") == "On", f"{device} disconnected")
+        self.live_temperature = self.camera in available("CCD_TEMPERATURE")
         self.hardware = hardware
         self.wheel, self.cap, self.rotator, self.motor_status = hardware
 
@@ -181,10 +192,14 @@ class Assisted:
     def slot_for(self, name):
         require(name != "NoFilter", "Science filter missing for configured wheel")
         prefix = self.wheel + ".FILTER_NAME.FILTER_SLOT_NAME_"
-        slots = [line.split("=")[0][len(prefix):] for line in
-                 self.ex.indi_get(self.wheel + ".FILTER_NAME.*").splitlines()
-                 if line.startswith(prefix) and line.partition("=")[2].strip() == name]
-        require(len(slots) == 1 and slots[0].isdigit(), f"Unknown or ambiguous filter {name}")
+        names = {}
+        for line in self.ex.indi_get(self.wheel + ".FILTER_NAME.*").splitlines():
+            if line.startswith(prefix):
+                slot, _, value = line[len(prefix):].partition("=")
+                require(slot.isdigit() and names.setdefault(slot, value.strip()) == value.strip(),
+                        "Conflicting filter slot readback")
+        slots = [slot for slot, value in names.items() if value == name]
+        require(len(slots) == 1, f"Unknown or ambiguous filter {name}")
         return slots[0]
 
     def select(self, name):
@@ -204,17 +219,25 @@ class Assisted:
             self.ex.indi_set(slot + "=" + wanted)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            if self.selected(name):
-                return
+            # Some wheels briefly stop responding while the slot changes.
+            # Retry readback only. Never repeat a command or accept a conflict.
+            try:
+                if self.selected(name):
+                    return
+            except MissingReadback:
+                pass
             time.sleep(0.5)
         raise RuntimeError(f"Filter did not settle on {name}")
 
     def selected(self, name):
         if not self.wheel:
             return True
-        pos = self.read(self.wheel + ".FILTER_SLOT.FILTER_SLOT_VALUE")
         state = self.read(self.wheel + ".FILTER_SLOT._STATE")
-        return state == "Ok" and self.read(self.wheel + ".FILTER_NAME.FILTER_SLOT_NAME_" + pos) == name
+        if state == "Busy":
+            return False
+        require(state in ("Idle", "Ok"), "Wheel state invalid")
+        pos = self.read(self.wheel + ".FILTER_SLOT.FILTER_SLOT_VALUE")
+        return self.read(self.wheel + ".FILTER_NAME.FILTER_SLOT_NAME_" + pos) == name
 
     def position(self, key, move=False):
         if not self.rotator:
@@ -238,7 +261,8 @@ class Assisted:
     def prepare(self, key, dark):
         self.preflight()
         self.cover(dark)
-        self.position(key, move=dark or self.allow_rotation)
+        if not dark:
+            self.position(key, move=self.allow_rotation)
         self.select(self.blackout if dark and self.blackout else key[0])
 
     def acquire(self, group, kind, duration, count):
@@ -246,7 +270,8 @@ class Assisted:
         dark = kind == "dark"
         selected = self.blackout if dark and self.blackout else key[0]
         self.preflight()
-        self.position(key)
+        if not dark:
+            self.position(key)
         self.cover(dark)
         require(self.selected(selected), "Filter changed")
         directory = Path(tempfile.mkdtemp(prefix=kind + "-", dir=root))
@@ -278,6 +303,8 @@ class Assisted:
             ET.SubElement(job, "Filter").text = selected
         queue = directory / "capture.esq"
         tree.write(queue, encoding="utf-8", xml_declaration=True)
+        self.samples = []
+        self.sample_temperature()
         self.ex.dbus("clearSequenceQueue")
         result = self.ex.dbus("loadSequenceQueue", str(queue), self.train, "false", "FlatCalibration")
         require("true" in result.lower(), "Ekos refused the calibration queue")
@@ -288,9 +315,11 @@ class Assisted:
             self.ex.dbus("stop")
             raise
         self.preflight()
-        self.position(key)
+        if not dark:
+            self.position(key)
         self.cover(dark)
         require(self.selected(selected), "Wheel readback changed during acquisition")
+        self.sample_temperature()
         for item, tag in zip(("X", "Y", "WIDTH", "HEIGHT"), "XYWH"):
             value = self.read(f"{key[1]}.CCD_FRAME.{item}")
             require(float(value) == int(frame.findtext(tag)), f"CCD_FRAME {item} mismatch")
@@ -302,6 +331,14 @@ class Assisted:
             with fits.open(path, mode="update", memmap=False) as hdus:
                 hdus[0].header["SESSION"] = self.session
         return paths
+
+    def sample_temperature(self):
+        if self.live_temperature:
+            prop = self.camera + ".CCD_TEMPERATURE."
+            require(self.read(prop + "_STATE") in ("Ok", "Idle", "Busy"), "Invalid temperature state")
+            value = float(self.read(prop + "CCD_TEMPERATURE_VALUE"))
+            require(math.isfinite(value), "Invalid sensor temperature")
+            self.samples.append(value)
 
     def inspect(self, group, path, dark=False):
         key, geometry, root = group
@@ -316,12 +353,19 @@ class Assisted:
             expected = self.blackout if dark and self.blackout else key[0]
             require(fc.profile_from_header(hdr) == expected or
                     (dark and fc.profile_from_header(hdr) == "NoFilter"), f"Wrong filter in {path}")
-            if key[6] is not None:
+            if not dark and key[6] is not None:
                 require(hdr.get("ROTSTEPS") == key[6], "Rotator position mismatch")
             seconds = float(hdr["EXPTIME"])
             require(self.low <= seconds <= self.high, f"Exposure outside limits in {path}")
             adu = float(np.median(hdu.data))
             require(math.isfinite(adu), f"Invalid pixels in {path}")
+            if dark:
+                # Local medians catch partial illumination and tolerate isolated hot pixels.
+                tiles = (tile for row in np.array_split(hdu.data, 8)
+                         for tile in np.array_split(row, 8, axis=1))
+                require(adu <= self.dark_limit and
+                        all(float(np.median(tile)) <= self.dark_limit for tile in tiles),
+                        f"Possible light contamination in {path} (limit {self.dark_limit} ADU)")
             return seconds, adu
 
     def acceptable(self, adu):
@@ -350,12 +394,31 @@ class Assisted:
                 record["rotsteps"] == key[6], "Checkpoint belongs to another group")
         require(len(set(paths)) == len(paths) == self.count and record["geometry"] == group[1],
                 "Calibration checkpoint mismatch")
+        temperatures = []
         for path in paths:
             require(digest(path) == record["sha256"][str(path)], f"Changed file {path}")
             actual, adu = self.inspect(group, path, kind == "darkflats")
             require(actual == record["exposure"], f"Exposure mismatch in {path}")
+            temp = fits.getheader(path).get("CCD-TEMP")
+            if temp is not None:
+                temperatures.append(float(temp))
             if kind == "flats":
                 require(self.acceptable(adu), f"Production ADU out of tolerance in {path}")
+
+        require(len(temperatures) in (0, self.count), "Partial FITS temperature data")
+        live = record.get(kind + "_live_c", [])
+        require(len(live) in (0, 2), "Incomplete temperature readback")
+        samples = temperatures + live
+        require(all(math.isfinite(t) for t in samples), "Invalid sensor temperature")
+        record[kind + "_temperature_c"] = samples
+        if kind == "darkflats":
+            flats = record["flats_temperature_c"]
+            require(bool(samples) == bool(flats), "Missing matching temperature data")
+            samples = flats + samples
+        if samples:
+            require(max(samples) - min(samples) <= self.temp_limit, "Sensor temperature mismatch")
+        elif kind == "darkflats":
+            print("No sensor temperature telemetry. Temperature match unverified.")
 
     def run(self, groups, dry=False):
         pending = []
@@ -429,7 +492,7 @@ class Assisted:
                 accepted, _ = self.inspect(group, paths[0])
                 record = dict(session=self.session, profile=key[0], camera=key[1], gain=key[2],
                               offset=key[3], binning=dict(x=key[4], y=key[5]), rotsteps=key[6],
-                              geometry=geometry, exposure=accepted, flats=list(map(str, paths)),
+                              geometry=geometry, flats_live_c=self.samples, exposure=accepted, flats=list(map(str, paths)),
                               sha256={str(p): digest(p) for p in paths}, status="flats_verified")
                 self.verify(group, record, "flats")
                 commit(root / "flats.json", record)
@@ -442,6 +505,9 @@ class Assisted:
             self.prepare(group[0], True)
             record["blackout_filter"] = self.blackout
             paths = self.acquire(group, "dark", record["exposure"], self.count)
+            record["darkflats_live_c"] = self.samples
+            record["dark_max_adu"] = self.dark_limit
+            record["temperature_tolerance_c"] = self.temp_limit
             record["darkflats"] = list(map(str, paths))
             record["sha256"].update({str(p): digest(p) for p in paths})
             self.verify(group, record, "flats")
