@@ -1,0 +1,216 @@
+"""Offline tests of the real ESQ builders, FITS validation and nightly state."""
+import json
+import runpy
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from astropy.io import fits
+
+import flat_assisted as assisted
+import flat_common as fc
+
+ROOT = Path(__file__).resolve().parent
+
+
+class AssistedTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.session = "20261220"
+        self.config = runpy.run_path(str(ROOT / "flat-setup.py"))["DEFAULTS"]
+        self.config.update(ekos={"optical_train": "Example"})
+        self.config["panel"] = {"mode": "manual", "filter_wheel": "Wheel", "target_adu": 10000}
+        self.config["frames"]["flats_per_group"] = 2
+        self.config["output"]["root"] = str(self.root / "output")
+        self.ex = runpy.run_path(str(ROOT / "flats-nightly.py"))["load_executor"]()
+        self.ex.TEMPLATE = ROOT / "templates/flat-calibration.esq"
+        self.ex.run = lambda cmd: "Wheel.FILTER_SLOT.FILTER_SLOT_VALUE=1"
+        self.ex.indi_get = self.read
+        self.ex.indi_set = self.write
+        self.ex.dbus = self.bus
+        self.ex.wait_for_completion = lambda: None
+        self.slot = "1"
+        self.calls = []
+        self.writes = []
+        self.prompts = []
+        self.level = [40000, 5000]
+        self.interrupt = False
+        self.bad = {}
+        self.shift = 0
+        for name in ("R", "G"):
+            self.image(self.root / (name + ".fits"), name, "Light", 120, 1000)
+        self.groups = fc.find_session_groups(self.root, self.session)
+
+    def image(self, path, name, kind, seconds, level):
+        header = fits.Header(dict(SESSION=self.session, INSTRUME="Camera", FILTER=name,
+                                  GAIN=90, OFFSET=50, XBINNING=1, YBINNING=1, XORGSUBF=0,
+                                  YORGSUBF=2, IMAGETYP=kind + " Frame", EXPTIME=seconds))
+        header.update(self.bad)
+        fits.writeto(path, np.full((16, 16), level, dtype=np.uint16), header)
+
+    def read(self, key):
+        if key == "Wheel.FILTER_NAME.*":
+            return "Wheel.FILTER_NAME.FILTER_SLOT_NAME_1=R\nWheel.FILTER_NAME.FILTER_SLOT_NAME_2=G"
+        value = {"Wheel.FILTER_SLOT.FILTER_SLOT_VALUE": self.slot,
+                 "Wheel.FILTER_SLOT._STATE": "Ok", "Wheel.FILTER_NAME.FILTER_SLOT_NAME_1": "R",
+                 "Wheel.FILTER_NAME.FILTER_SLOT_NAME_2": "G",
+                 "Camera.CCD_FRAME.X": 0, "Camera.CCD_FRAME.Y": 2,
+                 "Camera.CCD_FRAME.WIDTH": 16, "Camera.CCD_FRAME.HEIGHT": 16}.get(key)
+        return "" if value is None else f"{key}={value}"
+
+    def write(self, command):
+        self.assertTrue(command.startswith("Wheel.FILTER_SLOT.FILTER_SLOT_VALUE="))
+        self.writes.append(command)
+        self.slot = command.split("=")[1]
+
+    def bus(self, method, *args):
+        if method == "getSequenceQueueStatus":
+            return "('Idle',)"
+        if method == "loadSequenceQueue":
+            self.job = ET.parse(args[0]).find("Job")
+            return "(true,)"
+        if method != "start":
+            self.assertIn(method, ("clearSequenceQueue", "stop"))
+            return
+        job = self.job
+        name = job.findtext("Filter")
+        if not self.config["panel"]["filter_wheel"]:
+            self.assertIsNone(name)
+            name = ("R", "G")[int(self.slot)-1]
+        self.assertEqual(name, ("R", "G")[int(self.slot)-1])
+        kind = job.findtext("Type")
+        duration = float(job.findtext("Exposure"))
+        self.assertTrue(0.5 <= duration <= 5)
+        self.assertEqual(job.findtext("Frame/Y"), "2")
+        self.assertEqual(job.findtext("Calibration/FlatDuration/Type"), "Manual")
+        self.calls.append((kind, name, duration))
+        if kind == "Flat" and int(job.findtext("Count")) > 1:
+            duration += self.shift
+        level = self.level[int(self.slot)-1] * duration if kind == "Flat" else 200
+        for i in range(int(job.findtext("Count"))):
+            self.image(Path(job.findtext("FITSDirectory")) / f"{i}.fits", name, kind, duration, level)
+            if self.interrupt and kind == "Dark":
+                raise KeyboardInterrupt
+
+    def answer(self, prompt):
+        self.prompts.append(prompt)
+        if "Dim" in prompt:
+            self.level[0] = 20000
+        if "Increase" in prompt:
+            self.level[1] = 2000
+        return "YES"
+
+    def execute(self, answer=None):
+        with patch("builtins.input", side_effect=answer or self.answer):
+            assisted.Assisted(self.ex, self.config, self.session).run(self.groups)
+
+    def manifests(self):
+        return [json.loads(p.read_text()) for p in self.root.rglob("manifest.json")]
+
+    def test_two_pass(self):
+        self.execute()
+        self.assertEqual(len(self.prompts), 3)
+        self.assertTrue(self.writes)
+        self.assertTrue(all(c[0] == "Flat" for c in self.calls[:-2]))
+        self.assertEqual(set(self.calls[-2:]), {("Dark", "R", .5), ("Dark", "G", 2)})
+        self.assertEqual(len(self.manifests()), 2)
+        count = len(self.calls)
+        self.execute()
+        self.assertEqual(len(self.calls), count)
+
+    def test_too_dim(self):
+        self.level[1] = 500
+        self.execute()
+        self.assertIn(("Dark", "G", 5), self.calls)
+
+    def test_interrupt_and_recover(self):
+        self.interrupt = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.execute()
+        self.assertFalse(self.manifests())
+        previous = {p: assisted.digest(p) for p in self.root.rglob("*.fits")}
+        self.calls.clear()
+        self.interrupt = False
+        self.execute()
+        self.assertTrue(all(k == "Dark" for k, _, _ in self.calls))
+        self.assertEqual(len(self.manifests()), 2)
+        self.assertTrue(all(assisted.digest(p) == h for p, h in previous.items()))
+
+    def test_cancel(self):
+        with self.assertRaises(RuntimeError):
+            self.execute(lambda _: "NO")
+        self.assertFalse(self.calls)
+        with self.assertRaises(RuntimeError):
+            self.execute(lambda q: "NO" if "light-tight" in q else self.answer(q))
+        self.assertFalse(self.manifests())
+        self.assertFalse(any(k == "Dark" for k, _, _ in self.calls))
+
+    def test_reject_header(self):
+        for field, value in (("FILTER", "X"), ("YORGSUBF", 10), ("GAIN", 0), ("EXPTIME", .01)):
+            self.bad = {field: value}
+            with self.assertRaises(RuntimeError):
+                self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_interlocks(self):
+        self.ex.get_active_rotator = lambda camera: "Rotator"
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.ex.run = lambda _: "Cap.CAP_PARK.PARK=On"
+        with self.assertRaisesRegex(RuntimeError, "dedicated"):
+            self.execute()
+        self.assertFalse(self.calls)
+
+    def test_unknown_filter(self):
+        self.ex.indi_get = lambda k: "" if k.endswith("FILTER_NAME.*") else self.read(k)
+        with self.assertRaisesRegex(RuntimeError, "Unknown or ambiguous"):
+            self.execute()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.writes)
+
+    def test_no_wheel(self):
+        self.config["panel"]["filter_wheel"] = ""
+        def respond(prompt):
+            for slot, name in enumerate(("R", "G"), 1):
+                if f"verify filter {name}." in prompt:
+                    self.slot = str(slot)
+            return self.answer(prompt)
+        self.execute(respond)
+        self.assertFalse(self.writes)
+        self.assertEqual(len(self.manifests()), 2)
+
+    def test_actual_duration(self):
+        self.shift = 0.001
+        self.execute()
+        self.assertEqual(set(self.calls[-2:]), {("Dark", "R", .501), ("Dark", "G", 2.001)})
+
+    def test_changed_checkpoint(self):
+        self.execute()
+        path = Path(self.manifests()[0]["flats"][0])
+        with path.open("ab") as stream:
+            stream.write(b"modified")
+        with self.assertRaisesRegex(RuntimeError, "Changed file"):
+            self.execute()
+
+    def test_frame_readback(self):
+        self.ex.indi_get = lambda k: k+"=5" if k.endswith("CCD_FRAME.X") else self.read(k)
+        with self.assertRaisesRegex(RuntimeError, "CCD_FRAME"):
+            self.execute()
+        self.assertFalse(self.manifests())
+
+    def test_unattended(self):
+        for yes in (True, False):
+            with patch("sys.stdin.isatty", return_value=False), self.assertRaises(RuntimeError):
+                assisted.nightly(self.ex, self.config, self.session,
+                                 SimpleNamespace(yes=yes, force=False, dry_run=False))
+        self.assertFalse(self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

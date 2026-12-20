@@ -63,6 +63,8 @@ def configure_runtime(config):
     Resolve site-specific Ekos/INDI names from configuration
     and ensure runtime directories exist.
     """
+    if config.get("panel", {}).get("mode") == "manual":
+        raise RuntimeError("Use flatengine nightly for attended manual panel calibration.")
     global TRAIN
     global FLAT_DEVICE
 

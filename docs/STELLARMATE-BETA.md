@@ -107,7 +107,17 @@ In KStars:
 4. Confirm that the panel can be operated safely through its normal INDI driver and that the imaging camera saves local FITS files.
 5. Save your existing science capture sequence (.esq) before calibration. FlatEngine stops and clears the current Capture queue when loading its calibration queue. Ensure Scheduler and Capture are both idle; do not run two capture controllers at once.
 
-For this beta, use a controllable panel with verified Flip-Flat-style cap and brightness properties. The setup interface offers other panel modes, but the present calibration and execution code still assumes these controls. A manual panel, fixed panel or different driver is **not yet qualified** simply because its name can be entered.
+### Assisted alternative for a manual panel
+
+For an LED tracing tablet or similar panel, follow the [assisted setup and recovery instructions](../README.md#assisted-calibration-with-a-manual-panel) instead of the automated panel steps below. This path has synthetic test coverage only.
+
+Use the same desktop session as KStars and confirm that Flatpak can access the template, queues and output directory. Use a dedicated profile without a cap or light box. Secure the telescope and leave the rotator stationary. Save any existing Capture queue before proceeding.
+
+In `flatengine setup`, choose **manual**, set a median target in the camera's stored ADU, enable dark-flats and enter the INDI wheel name or `-`. Verify the exposure limits and template Frame. Preview with `flatengine nightly --session YYYYMMDD --dry-run`. Then run without `--dry-run` in the terminal. Stay present to position the panel, adjust brightness if requested and confirm light-tight closure for dark-flats. Never schedule assisted runs. Inspect filter, ROI, gain, offset and matching exposure in both sets before using the calibration.
+
+### Automated panel procedure
+
+The remaining panel instructions assume a controllable Flip-Flat with verified cap and brightness properties. Fixed panels remain unqualified.
 
 With the profile connected, inspect the named panel (replace the example name):
 

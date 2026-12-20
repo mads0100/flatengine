@@ -424,6 +424,15 @@ def main():
         ] = False
 
     else:
+        panel = config["panel"]
+        panel.pop("device", None)
+        panel["target_adu"] = ask_int("Target median in stored FITS ADU", panel.get("target_adu", 30000), 1)
+        panel["filter_wheel"] = ask_text(
+            "INDI electronic filter wheel (use - for manual/no wheel)",
+            panel.get("filter_wheel") or "-",
+        )
+        if panel["filter_wheel"] == "-":
+            panel["filter_wheel"] = ""
         config["panel"]["can_power"] = False
         config["panel"][
             "can_set_brightness"

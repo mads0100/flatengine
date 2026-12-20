@@ -82,6 +82,7 @@ mkdir -p \
 
 scripts=(
     flat_common.py
+    flat_assisted.py
     flat-setup.py
     flat-calibrate.py
     flats-plan.py
@@ -295,6 +296,7 @@ echo
 echo "Running syntax checks..."
 
 python3 -m py_compile \
+    "${SCRIPT_DIR}/flat_assisted.py" \
     "${SCRIPT_DIR}/flat_common.py" \
     "${SCRIPT_DIR}/flat-setup.py" \
     "${SCRIPT_DIR}/flat-calibrate.py" \

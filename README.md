@@ -2,7 +2,29 @@
 
 FlatEngine automates nightly astrophotography flat-field calibration around KStars/Ekos and INDI.
 
-It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then captures flats and dark-flats using an automated flat panel.
+It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then captures flats and dark-flats with an automated Flip-Flat or an operator-positioned panel.
+
+## Assisted calibration with a manual panel
+
+Use an evenly illuminated panel such as a dimmable LED tracing tablet. Stay at the telescope throughout. The automated Flip-Flat instructions below use a separate mode.
+
+1. Secure the telescope, stabilize the camera temperature and disable competing automation. Use an idle Ekos Capture queue that can be cleared. Connect a dedicated profile without a cap or light box on the same INDI server as FlatEngine. The assisted workflow refuses detected panel controls and sends no panel, cap or rotator commands.
+2. Run `flatengine setup`. Choose **manual**, specify the exact optical train and enter the target median in stored FITS ADU appropriate to the camera. Keep dark-flats enabled. Set the preferred exposure between the minimum and maximum preferred values. Both limits are enforced in this mode.
+3. Enter the exact INDI wheel device name for automatic selection. Filter names must match the science headers and the wheel must expose FILTER_NAME and FILTER_SLOT. Enter `-` for no wheel or operator changes. Confirm each requested manual filter. Named science filters require matching flat headers.
+4. Preview the groups, then run from an interactive terminal. Substitute the science session date.
+
+```sh
+flatengine nightly --session 20261220 --dry-run
+flatengine nightly --session 20261220
+```
+
+Position and illuminate the panel once. Type YES when ready. FlatEngine probes each group and requests a brightness adjustment if the exposure limits prevent convergence. After all flats pass, remove the panel once and confirm the telescope is light-tight. Each dark-flat set uses its group's measured production exposure. Respond to any separate Ekos cover prompts. Do not use Scheduler, redirected input, `--yes`, `--force`, or the automated profile learning and execution commands.
+
+Use one camera and stationary rotator position per run. Separate incompatible sets into different science directories with `FLATENGINE_PICTURES`. An active rotator must already match the science ROTSTEPS. Verify the template Frame when origin metadata is absent. FlatEngine checks live CCD_FRAME and captured FITS geometry.
+
+**Recovery.** Decline a prompt or press Ctrl-C. Verify Capture has stopped and leave the equipment safe. Rerun the same command with unchanged settings. Under the output root, `<session>/assisted/<group>/` keeps separate attempt directories. A verified `flats.json` checkpoint permits dark-only recovery. A group receives `manifest.json` after both sets pass. The next run rechecks hashes and frame contents. Incomplete sets are retried in fresh directories. Preserve failed attempts for inspection and use a fresh output root if a checkpoint fails verification.
+
+Offline tests use synthetic FITS files and simulated device responses. Run `python3 -m unittest -v test_assisted` and `python3 flats-regression.py` from the checkout. Physical operation remains unverified.
 
 ## Known Limitations
 
