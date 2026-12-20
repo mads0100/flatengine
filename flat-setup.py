@@ -428,11 +428,19 @@ def main():
         panel.pop("device", None)
         panel["target_adu"] = ask_int("Target median in stored FITS ADU", panel.get("target_adu", 30000), 1)
         panel["filter_wheel"] = ask_text(
-            "INDI electronic filter wheel (use - for manual/no wheel)",
-            panel.get("filter_wheel") or "-",
+            "Wheel (auto uses Capture, - for manual/no wheel)",
+            panel.get("filter_wheel", "auto") or "-",
         )
         if panel["filter_wheel"] == "-":
             panel["filter_wheel"] = ""
+        cap = ask_text("Dust cap (auto detects one, exact name requires it, - for none)",
+                       panel.get("cap_device", "auto") or "-")
+        panel["cap_device"] = "" if cap == "-" else cap
+        blackout = ask_text("Verified opaque filter name (- for none)", panel.get("blackout_filter") or "-")
+        panel["blackout_filter"] = "" if blackout == "-" else blackout
+        panel["allow_panel_rotation"] = ask_bool(
+            "Is rotation safe with the panel mounted and cables clear?", False
+        )
         config["panel"]["can_power"] = False
         config["panel"][
             "can_set_brightness"

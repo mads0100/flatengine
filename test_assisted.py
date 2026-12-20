@@ -30,7 +30,13 @@ class AssistedTests(unittest.TestCase):
         self.config["output"]["root"] = str(self.root / "output")
         self.ex = runpy.run_path(str(ROOT / "flats-nightly.py"))["load_executor"]()
         self.ex.TEMPLATE = ROOT / "templates/flat-calibration.esq"
-        self.ex.run = lambda cmd: "Wheel.FILTER_SLOT.FILTER_SLOT_VALUE=1"
+        self.ex.get_kstars_dest = lambda: "org.kde.kstars"
+        self.ex.run = self.inventory
+        self.extra = ""
+        self.closed = True
+        self.steps = None
+        self.slots = ["R", "G", "Opaque"]
+        self.ekos_wheel = "Wheel"
         self.ex.indi_get = self.read
         self.ex.indi_set = self.write
         self.ex.dbus = self.bus
@@ -51,12 +57,35 @@ class AssistedTests(unittest.TestCase):
         header = fits.Header(dict(SESSION=self.session, INSTRUME="Camera", FILTER=name,
                                   GAIN=90, OFFSET=50, XBINNING=1, YBINNING=1, XORGSUBF=0,
                                   YORGSUBF=2, IMAGETYP=kind + " Frame", EXPTIME=seconds))
+        if self.steps is not None:
+            header["ROTSTEPS"] = self.steps
         header.update(self.bad)
         fits.writeto(path, np.full((16, 16), level, dtype=np.uint16), header)
 
+    def inventory(self, cmd):
+        if cmd[0] == "gdbus":
+            value = {"camera": "Camera", "opticalTrain": "Example", "filterWheel": self.ekos_wheel}[cmd[-1]]
+            return f"(<{value!r}>,)"
+        result = "Camera.CCD_FRAME.X=0\n" + self.extra
+        if self.ekos_wheel:
+            result += "\nWheel.FILTER_SLOT.FILTER_SLOT_VALUE=1\nWheel.FILTER_NAME.FILTER_SLOT_NAME_1=R"
+        return result
+
     def read(self, key):
+        if key.endswith(".CONNECTION.CONNECT"):
+            return key + "=On"
         if key == "Wheel.FILTER_NAME.*":
-            return "Wheel.FILTER_NAME.FILTER_SLOT_NAME_1=R\nWheel.FILTER_NAME.FILTER_SLOT_NAME_2=G"
+            return "\n".join(f"Wheel.FILTER_NAME.FILTER_SLOT_NAME_{i}={name}"
+                             for i, name in enumerate(self.slots, 1))
+        if key == "Cap.*.*":
+            action = "PARK" if self.closed else "UNPARK"
+            return f"Cap.CAP_PARK.{action}=On"
+        if key.startswith("Cap.CAP_PARK."):
+            value = {"PARK": "On" if self.closed else "Off", "UNPARK": "Off" if self.closed else "On",
+                     "_STATE": "Ok"}[key.split(".")[-1]]
+            return f"{key}={value}"
+        if key == "Wheel.FILTER_NAME.FILTER_SLOT_NAME_3":
+            return f"{key}=Opaque"
         value = {"Wheel.FILTER_SLOT.FILTER_SLOT_VALUE": self.slot,
                  "Wheel.FILTER_SLOT._STATE": "Ok", "Wheel.FILTER_NAME.FILTER_SLOT_NAME_1": "R",
                  "Wheel.FILTER_NAME.FILTER_SLOT_NAME_2": "G",
@@ -65,6 +94,10 @@ class AssistedTests(unittest.TestCase):
         return "" if value is None else f"{key}={value}"
 
     def write(self, command):
+        if command in ("Cap.CAP_PARK.PARK=On", "Cap.CAP_PARK.UNPARK=On"):
+            self.closed = command == "Cap.CAP_PARK.PARK=On"
+            self.writes.append(command)
+            return
         self.assertTrue(command.startswith("Wheel.FILTER_SLOT.FILTER_SLOT_VALUE="))
         self.writes.append(command)
         self.slot = command.split("=")[1]
@@ -80,10 +113,10 @@ class AssistedTests(unittest.TestCase):
             return
         job = self.job
         name = job.findtext("Filter")
-        if not self.config["panel"]["filter_wheel"]:
+        if not self.ekos_wheel:
             self.assertIsNone(name)
-            name = ("R", "G")[int(self.slot)-1]
-        self.assertEqual(name, ("R", "G")[int(self.slot)-1])
+            name = self.slots[int(self.slot)-1]
+        self.assertEqual(name, self.slots[int(self.slot)-1])
         kind = job.findtext("Type")
         duration = float(job.findtext("Exposure"))
         self.assertTrue(0.5 <= duration <= 5)
@@ -162,8 +195,8 @@ class AssistedTests(unittest.TestCase):
         self.ex.get_active_rotator = lambda camera: "Rotator"
         with self.assertRaises(RuntimeError):
             self.execute()
-        self.ex.run = lambda _: "Cap.CAP_PARK.PARK=On"
-        with self.assertRaisesRegex(RuntimeError, "dedicated"):
+        self.extra = "Panel.FLAT_LIGHT_CONTROL.FLAT_LIGHT_ON=Off"
+        with self.assertRaisesRegex(RuntimeError, "light boxes"):
             self.execute()
         self.assertFalse(self.calls)
 
@@ -176,6 +209,7 @@ class AssistedTests(unittest.TestCase):
 
     def test_no_wheel(self):
         self.config["panel"]["filter_wheel"] = ""
+        self.ekos_wheel = ""
         def respond(prompt):
             for slot, name in enumerate(("R", "G"), 1):
                 if f"verify filter {name}." in prompt:
@@ -184,6 +218,108 @@ class AssistedTests(unittest.TestCase):
         self.execute(respond)
         self.assertFalse(self.writes)
         self.assertEqual(len(self.manifests()), 2)
+
+    def test_automatic_wheel_and_cap(self):
+        self.config["panel"]["filter_wheel"] = "auto"
+        self.extra = "Cap.CAP_PARK.PARK=On"
+        with patch("flat_assisted.time.sleep"):
+            self.execute()
+        self.assertEqual([x for x in self.writes if "CAP_PARK" in x],
+                         ["Cap.CAP_PARK.UNPARK=On", "Cap.CAP_PARK.PARK=On"])
+        self.assertTrue(self.closed)
+        self.assertEqual(len(self.manifests()), 2)
+
+    def test_manual_driver(self):
+        self.ekos_wheel = "Manual Filter"
+        self.config["panel"]["filter_wheel"] = "auto"
+        self.ex.run = lambda cmd: (self.inventory(cmd) if cmd[0] == "gdbus" else
+                                   self.inventory(cmd).replace("Wheel.", "Manual Filter."))
+        self.ex.indi_get = lambda k: self.read(k.replace("Manual Filter.", "Wheel.")).replace(
+            "Wheel.", "Manual Filter.")
+        self.ex.wait_for_manual_filter = lambda name: setattr(self, "slot", str(self.slots.index(name)+1))
+        self.execute()
+        self.assertFalse(self.writes)
+        self.assertEqual(len(self.manifests()), 2)
+
+    def test_required_cap_missing(self):
+        self.config["panel"]["cap_device"] = "Cap"
+        with self.assertRaisesRegex(RuntimeError, "dust cap"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_blackout(self):
+        self.config["panel"]["blackout_filter"] = "Opaque"
+        self.execute()
+        self.assertEqual({name for kind, name, _ in self.calls if kind == "Dark"}, {"Opaque"})
+        self.assertEqual({m["profile"] for m in self.manifests()}, {"R", "G"})
+
+    def test_missing_blackout(self):
+        self.config["panel"]["blackout_filter"] = "Missing"
+        with self.assertRaisesRegex(RuntimeError, "Unknown"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_ambiguous_caps(self):
+        self.extra = "Cap.CAP_PARK.PARK=On\nSecond.CAP_PARK.PARK=Off"
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_cap_alert(self):
+        self.extra = "Cap.CAP_PARK.PARK=On"
+        self.ex.indi_get = lambda k: k+"=Alert" if k.endswith("CAP_PARK._STATE") else self.read(k)
+        with self.assertRaisesRegex(RuntimeError, "Cap state"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_motor_feedback_required(self):
+        self.extra = "Cap.CAP_PARK.PARK=On\nCap.Status.Motor=Moving"
+        with self.assertRaisesRegex(RuntimeError, "motor"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_automated_cover_contract(self):
+        status = "Panel.CAP_PARK.PARK=On\nPanel.Status.Cover=Closed\nPanel.Status.Motor=Stopped"
+        self.assertTrue(self.ex.cover_confirmed("Panel", status, True))
+        for line in status.splitlines():
+            self.assertFalse(self.ex.cover_confirmed("Panel", status.replace(line, ""), True))
+
+    def test_lost_wheel(self):
+        self.ekos_wheel = ""
+        with self.assertRaisesRegex(RuntimeError, "wheel"):
+            self.execute()
+        self.assertFalse(self.calls or self.writes)
+
+    def test_lost_cap_at_transition(self):
+        self.extra = "Cap.CAP_PARK.PARK=On"
+        def answer(prompt):
+            if "Remove" in prompt:
+                self.extra = ""
+            return self.answer(prompt)
+        with patch("flat_assisted.time.sleep"), self.assertRaisesRegex(RuntimeError, "Hardware changed"):
+            self.execute(answer)
+        self.assertFalse(self.manifests())
+        self.assertTrue(all(k == "Flat" for k, _, _ in self.calls))
+
+    def test_rotator_permission_and_readback(self):
+        self.extra = "Rot.ABS_ROTATOR_POSITION.ROTATOR_ABSOLUTE_POSITION=0"
+        self.steps = 0
+        for i, name in enumerate(("R", "G"), 1):
+            fits.setval(self.root / (name + ".fits"), "ROTSTEPS", value=i)
+        self.groups = fc.find_session_groups(self.root, self.session)
+        self.ex.get_active_rotator = lambda camera: "Rot"
+        self.ex.get_rotator_state = lambda device: "Ok"
+        self.ex.get_rotator_position = lambda device: self.steps
+        self.ex.move_rotator_to_light_state = lambda *args: None
+        with self.assertRaisesRegex(RuntimeError, "clearance"):
+            self.execute()
+        self.config["panel"]["allow_panel_rotation"] = True
+        with self.assertRaisesRegex(RuntimeError, "clearance"):
+            self.execute()
+        self.assertFalse(self.calls)
+        self.ex.move_rotator_to_light_state = lambda camera, steps, angle: setattr(self, "steps", steps)
+        self.execute()
+        self.assertEqual({m["rotsteps"] for m in self.manifests()}, {1, 2})
 
     def test_actual_duration(self):
         self.shift = 0.001

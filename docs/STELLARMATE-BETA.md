@@ -111,9 +111,9 @@ In KStars:
 
 For an LED tracing tablet or similar panel, follow the [assisted setup and recovery instructions](../README.md#assisted-calibration-with-a-manual-panel) instead of the automated panel steps below. This path has synthetic test coverage only.
 
-Use the same desktop session as KStars and confirm that Flatpak can access the template, queues and output directory. Use a dedicated profile without a cap or light box. Secure the telescope and leave the rotator stationary. Save any existing Capture queue before proceeding.
+Use the same desktop session as KStars and confirm that Flatpak can access the template, queues and output directory. Select the main Capture train. Disconnect controllable light boxes. A standalone cap can open before placement and close after removal. Secure the telescope and verify clearance before any movement. Save any existing Capture queue before proceeding.
 
-In `flatengine setup`, choose **manual**, set a median target in the camera's stored ADU, enable dark-flats and enter the INDI wheel name or `-`. Verify the exposure limits and template Frame. Preview with `flatengine nightly --session YYYYMMDD --dry-run`. Then run without `--dry-run` in the terminal. Stay present to position the panel, adjust brightness if requested and confirm light-tight closure for dark-flats. Never schedule assisted runs. Inspect filter, ROI, gain, offset and matching exposure in both sets before using the calibration.
+In `flatengine setup`, choose **manual**, set a median target in the camera's stored ADU, enable dark-flats and choose `auto` for Capture wheel and standalone cap discovery. Enter exact device names to require them or `-` for absent devices. Configure a blackout filter only after verifying opacity. Keep rotation with the panel installed disabled unless physically safe. Verify the exposure limits and template Frame. Preview with `flatengine nightly --session YYYYMMDD --dry-run`. Then run without `--dry-run` in the terminal. Stay present to position the panel, adjust brightness if requested and confirm panel removal before automatic darkening or manually confirm light-tight closure. Never schedule assisted runs. Inspect filter, ROI, gain, offset and matching exposure in both sets before using the calibration.
 
 ### Automated panel procedure
 
@@ -225,7 +225,7 @@ The ASI294MM Pro supports different sensor modes and ADC depths. The --bits sett
 
 FlatEngine will attempt to adjust brightness, acquire an ADU probe and learn a brightness/exposure combination. The profile is saved in ~/.config/flatengine/flat-filters.json only after successful calibration. Inspect the resulting probe, verify the filter and camera state, and confirm the panel light is off afterward. If an operation fails, stop, make the equipment safe in Ekos and preserve the log.
 
-Repeat for other filters individually only after the first filter passes. A different camera mode or optical configuration may require relearning. The current code does not explicitly select each slot of a motorized filter wheel; it verifies the resulting FITS FILTER header. For now, manually select the requested filter in Ekos and treat each filter as a separate attended test.
+Repeat for other filters individually only after the first filter passes. A different camera mode or optical configuration may require relearning. The automated panel learning procedure does not explicitly select each slot of a motorized filter wheel; it verifies the resulting FITS FILTER header. For now, manually select the requested filter in Ekos and treat each filter as a separate attended test.
 
 ## 8. Plan and execute a single supervised calibration group
 
