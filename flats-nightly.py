@@ -3,7 +3,6 @@
 from pathlib import Path
 from datetime import datetime, timedelta
 import argparse
-import importlib.util
 import json
 import math
 import subprocess
@@ -24,21 +23,7 @@ EXECUTOR = (
 PICTURES = fc.PICTURES
 
 
-def load_executor():
-    spec = importlib.util.spec_from_file_location(
-        "flats_execute",
-        EXECUTOR,
-    )
-
-    if spec is None or spec.loader is None:
-        raise RuntimeError(
-            f"Could not load executor: {EXECUTOR}"
-        )
-
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    return module
+load_executor = fc.load_executor
 
 
 def session_from_dateobs(date_obs):

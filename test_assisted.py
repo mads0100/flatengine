@@ -40,7 +40,10 @@ class AssistedTests(unittest.TestCase):
         self.ex.indi_get = self.read
         self.ex.indi_set = self.write
         self.ex.dbus = self.bus
-        self.ex.wait_for_completion = lambda: None
+        self.ex.wait_for_completion = lambda claim: None
+        self.ex.discover_kstars_capture_dest = self.ex.get_kstars_dest
+        self.job = None
+        self.complete = False
         self.slot = "1"
         self.calls = []
         self.writes = []
@@ -79,6 +82,8 @@ class AssistedTests(unittest.TestCase):
         return result
 
     def read(self, key):
+        if key.endswith(".CCD_EXPOSURE._STATE"):
+            return key + "=Ok"
         if key.endswith(".CONNECTION.CONNECT"):
             return key + "=On"
         if key == "Wheel.FILTER_NAME.*":
@@ -111,8 +116,20 @@ class AssistedTests(unittest.TestCase):
 
     def bus(self, method, *args):
         if method == "getSequenceQueueStatus":
-            return "('Idle',)"
+            return repr(("Complete" if self.complete else "Idle",))
+        values = dict(getJobCount=int(self.job is not None), getActiveJobID=-1,
+                      mainCameraDeviceName="Camera", findCameraPosition=0)
+        if self.job is not None:
+            job = self.job
+            values.update(getJobImageCount=int(job.findtext("Count")),
+                          getPicturesDirectory=job.findtext("FITSDirectory"),
+                          getJobExposureDuration=float(job.findtext("Exposure")),
+                          getJobFrameType=2 if job.findtext("Type") == "Dark" else 3,
+                          getJobPlaceholderFormat=job.findtext("PlaceholderFormat"))
+        if method in values:
+            return repr((values[method],))
         if method == "loadSequenceQueue":
+            self.complete = False
             self.job = ET.parse(args[0]).find("Job")
             return "(true,)"
         if method != "start":
@@ -137,6 +154,8 @@ class AssistedTests(unittest.TestCase):
             self.image(Path(job.findtext("FITSDirectory")) / f"{i}.fits", name, kind, duration, level)
             if self.interrupt and kind == "Dark":
                 raise KeyboardInterrupt
+        self.complete = True
+        return repr(("Example",))
 
     def answer(self, prompt):
         self.prompts.append(prompt)
@@ -176,6 +195,7 @@ class AssistedTests(unittest.TestCase):
         self.assertFalse(self.manifests())
         previous = {p: assisted.digest(p) for p in self.root.rglob("*.fits")}
         self.calls.clear()
+        self.job = None  # Operator has reconciled the interrupted queue.
         self.interrupt = False
         self.execute()
         self.assertTrue(all(k == "Dark" for k, _, _ in self.calls))

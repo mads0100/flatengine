@@ -463,3 +463,35 @@ def validate_and_stamp(paths, geometry, session, profile, dark, exposure=None):
             with fits.open(stream, mode="update", memmap=False) as hdus:
                 hdus[0].header["SESSION"] = (session, "Observing-night session identifier")
     return times
+
+
+def capture_lock():
+    """Share the existing assisted lock across all Capture writers."""
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = (STATE_DIR / "assisted.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError("FlatEngine Capture already in use") from exc
+    return lock
+
+
+def load_executor():
+    import importlib.util
+    EXECUTOR = Path(__file__).resolve().with_name("flats-execute.py")
+    spec = importlib.util.spec_from_file_location(
+        "flats_execute",
+        EXECUTOR,
+    )
+
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Could not load executor: {EXECUTOR}"
+        )
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module

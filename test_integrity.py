@@ -146,3 +146,127 @@ class Classification(Products):
             fits.delval(p, 'SESSION')
         files = self.ex['verify_new_flats'](self.geo, self.base/'flats', 'R', 2, 0, '20990101')
         self.assertEqual([fits.getval(p, 'SESSION') for p in files], ['20990101']*2)
+
+
+class Ownership(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.queue = self.root/'test.esq'
+        self.queue.write_text(f"""<SequenceQueue><Job><Type>Dark</Type><Count>2</Count>
+        <Exposure>1.5</Exposure><FITSDirectory>{self.root}</FITSDirectory>
+        <PlaceholderFormat>/dark_%s3</PlaceholderFormat></Job></SequenceQueue>""")
+        self.ex = runpy.run_path(str(ROOT/'flats-nightly.py'))['load_executor']()
+        self.ex.TRAIN = 'Train'
+        self.ex.CAMERA = 'Sim'
+        self.ex.KSTARS_DEST = ':1.2'
+        self.ex.discover_kstars_capture_dest = lambda: ':1.2'
+        self.ex.capture_property = lambda k: {'camera': 'Sim', 'opticalTrain': 'Train'}[k]
+        self.ex.indi_get = lambda key: key+'=Ok'
+        self.events = []
+        self.values = dict(getSequenceQueueStatus='Idle', getJobCount=0, getActiveJobID=-1,
+                           findCameraPosition=0, mainCameraDeviceName='Sim', getJobImageCount=2,
+                           getJobFrameType=2, getJobExposureDuration=1.5, getPicturesDirectory=str(self.root),
+                           getJobPlaceholderFormat='/dark_%s3', start='Train')
+        self.ex.dbus = self.bus
+
+    def bus(self, method, *args):
+        if method in ('stop', 'clearSequenceQueue', 'start', 'loadSequenceQueue'):
+            self.events.append((method, args))
+        if method == 'loadSequenceQueue':
+            self.values['getJobCount'] = 1
+            return '(true,)'
+        return repr((self.values.get(method),))
+
+    def load(self):
+        return self.ex.load_queue(self.queue, 'Dark', 'Sim')
+
+    def test_busy_queue_untouched(self):
+        self.values['getSequenceQueueStatus'] = 'Running'
+        with self.assertRaises(RuntimeError):
+            self.load()
+        self.assertEqual(self.events, [])
+
+    def test_foreign_or_ambiguous(self):
+        for key, val in [('getJobCount', 1), ('mainCameraDeviceName', 'Other'),
+                         ('findCameraPosition', 1), ('findCameraPosition', -1),
+                         ('getActiveJobID', 0), ('getSequenceQueueStatus', 'Suspended')]:
+            with self.subTest(key=key, value=val), patch.dict(self.values, {key: val}):
+                with self.assertRaises(RuntimeError):
+                    self.load()
+                self.assertEqual(self.events, [])
+
+    def test_owner_replaced(self):
+        self.ex.discover_kstars_capture_dest = lambda: ':1.8'
+        with self.assertRaises(RuntimeError):
+            self.load()
+        self.assertFalse(self.events)
+
+    def test_start_rechecks_identity(self):
+        for key, val in [('getJobFrameType', 0), ('getJobImageCount', 1),
+                         ('getJobExposureDuration', 3), ('getPicturesDirectory', '/elsewhere'),
+                         ('getJobCount', 2), ('getSequenceQueueStatus', 'Running'),
+                         ('getJobPlaceholderFormat', 'foreign')]:
+            with self.subTest(key=key), patch.dict(self.values):
+                claim = self.load()
+                self.values[key] = val
+                with self.assertRaises(RuntimeError):
+                    self.ex.start_verified(claim)
+        self.assertTrue(all(name == 'loadSequenceQueue' for name, args in self.events))
+
+    def test_lead_only(self):
+        claim = self.load()
+        self.ex.start_verified(claim)
+        self.assertEqual([x[0] for x in self.events], ['loadSequenceQueue', 'start'])
+        self.assertEqual(self.events[0][1][2], 'true')
+        self.assertEqual(self.events[1][1], ('',))
+
+    def test_busy_sensor(self):
+        self.ex.indi_get = lambda key: key+'=Busy'
+        with self.assertRaises(RuntimeError):
+            self.load()
+        self.assertFalse(self.events)
+
+    def test_duplicate_owners(self):
+        import subprocess
+        ex = runpy.run_path(str(ROOT/'flats-nightly.py'))['load_executor']()
+        ex.run = lambda args: ':1.2 200 kstars\n:1.5 300 kstars\norg.kde.kstars 200 kstars'
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=ex.CAPTURE_IFACE)):
+            with self.assertRaises(RuntimeError):
+                ex.discover_kstars_capture_dest()
+
+    def test_no_cleanup_of_unowned_jobs(self):
+        claim = self.load()
+        self.ex.start_verified(claim)
+        for state in ('Aborted', 'Error', 'Invalid', 'Incomplete', 'Complete'):
+            with self.subTest(state=state), patch.dict(self.values, getSequenceQueueStatus=state,
+                                                      getJobFrameType=0):
+                with self.assertRaises(RuntimeError):
+                    self.ex.wait_for_completion(claim)
+        with self.assertRaises(RuntimeError):
+            self.ex.wait_for_completion(claim, timeout=0)
+        self.assertEqual([m for m, _ in self.events], ['loadSequenceQueue', 'start'])
+
+    def test_shared_lock(self):
+        with patch.object(self.ex.fc, 'STATE_DIR', self.root):
+            with self.ex.fc.capture_lock():
+                with self.assertRaises(RuntimeError):
+                    with self.ex.fc.capture_lock():
+                        self.fail('second writer admitted')
+            with self.ex.fc.capture_lock():
+                pass
+
+    def test_duplicate_sensor_disagreement(self):
+        self.ex.indi_get = lambda k: k+'=Idle\n'+k+'=Busy'
+        with self.assertRaises(RuntimeError):
+            self.load()
+        self.assertFalse(self.events)
+
+    def test_replaced_after_load(self):
+        claim = self.load()
+        self.ex.discover_kstars_capture_dest = lambda: ':1.3'
+        with self.assertRaises(RuntimeError):
+            self.ex.start_verified(claim)
+        self.assertEqual(len(self.events), 1)

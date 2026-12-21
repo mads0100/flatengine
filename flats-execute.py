@@ -3,6 +3,8 @@
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import defaultdict
+import ast
+import re
 import argparse
 import json
 import math
@@ -152,7 +154,7 @@ def discover_kstars_capture_dest():
         if parts and parts[0].startswith(":"):
             candidates.append(parts[0])
 
-    candidates.append("org.kde.kstars")
+    owners = set()
 
     for dest in candidates:
         probe = subprocess.run(
@@ -173,10 +175,13 @@ def discover_kstars_capture_dest():
             probe.returncode == 0
             and CAPTURE_IFACE in probe.stdout
         ):
-            return dest
+            owners.add(dest)
+
+    if len(owners) == 1:
+        return owners.pop()
 
     raise RuntimeError(
-        "Could not find an active Ekos Capture instance."
+        "Expected exactly one Ekos Capture instance."
     )
 
 
@@ -1152,57 +1157,100 @@ def build_darkflat_queue(
     return dark_dir
 
 
-def load_queue(queue_path, queue_name):
-    dbus("stop")
-
-    time.sleep(1)
-
-    dbus(
-        "clearSequenceQueue"
-    )
-
-    result = dbus(
-        "loadSequenceQueue",
-        str(queue_path.resolve()),
-        TRAIN,
-        "false",
-        queue_name,
-    )
-
-    if "true" not in result.lower():
-        raise RuntimeError(
-            f"Ekos refused queue {queue_path}:\n"
-            + result
-        )
+def capture_property(name):
+    reply = run(["gdbus", "call", "--session", "--dest", get_kstars_dest(),
+                 "--object-path", CAPTURE_PATH, "--method",
+                 "org.freedesktop.DBus.Properties.Get", CAPTURE_IFACE, name])
+    match = re.fullmatch(r"\(<(.+)>,\)", reply.strip())
+    if not match:
+        raise RuntimeError(f"Cannot read Capture {name}")
+    return ast.literal_eval(match[1])
 
 
-def wait_for_completion(timeout=1800):
-    start = time.time()
+def value(method, *args):
+    try:
+        (result,) = ast.literal_eval(dbus(method, *args))
+    except (ValueError, SyntaxError, TypeError) as exc:
+        raise RuntimeError(f"Invalid Capture reply for {method}") from exc
+    return result
 
-    while time.time() - start < timeout:
-        result = dbus(
-            "getSequenceQueueStatus"
-        )
 
-        text = result.lower()
+def binding(camera, train):
+    if (not camera or not train or
+            value("findCameraPosition", train, "false") != 0 or
+            value("mainCameraDeviceName") != camera or
+            capture_property("camera") != camera or
+            capture_property("opticalTrain") != train):
+        raise RuntimeError("Capture lead camera or train mismatch")
 
-        if "complete" in text:
+
+def check_capture(camera, train, loaded=False):
+    if value("getSequenceQueueStatus") not in ("Idle", "Complete", "Invalid"):
+        raise RuntimeError("Capture busy or interrupted")
+    if get_kstars_dest() != discover_kstars_capture_dest():
+        raise RuntimeError("Capture service changed")
+    binding(camera, train)
+    key = camera + ".CCD_EXPOSURE._STATE"
+    state = set(indi_get(key).strip().splitlines())
+    status = value("getSequenceQueueStatus")
+    count = value("getJobCount")
+    ready = (status == "Idle" and count == 1) if loaded else (
+        status == "Complete" or (status in ("Idle", "Invalid") and count == 0))
+    if (not ready or value("getActiveJobID") != -1 or
+            state not in ({key+"=Ok"}, {key+"=Idle"})):
+        raise RuntimeError(f"Capture unavailable ({status}, {count} jobs, {state})")
+
+
+def verify_job(claim):
+    camera, train, fields = claim
+    binding(camera, train)
+    for method, expected in fields.items():
+        args = (0,) if method in ("getJobFrameType", "getJobImageCount", "getJobExposureDuration") else ()
+        actual = value(method, *args)
+        if actual != expected:
+            raise RuntimeError(f"Capture {method} expected {expected!r}, got {actual!r}")
+
+
+def load_queue(queue_path, queue_name, camera, train=None):
+    train = train or TRAIN
+    jobs = ET.parse(queue_path).findall("Job")
+    if len(jobs) != 1 or jobs[0].findtext("Type") not in ("Dark", "Flat"):
+        raise RuntimeError("Expected one calibration job")
+    job = jobs[0]
+    fields = dict(getJobCount=1, getJobFrameType=2 if job.findtext("Type") == "Dark" else 3,
+                  getJobImageCount=int(job.findtext("Count")),
+                  getPicturesDirectory=job.findtext("FITSDirectory"),
+                  getJobPlaceholderFormat=job.findtext("PlaceholderFormat"))
+    if job.findtext("Calibration/FlatDuration/Type") != "ADU":
+        fields["getJobExposureDuration"] = float(job.findtext("Exposure"))
+    claim = camera, train, fields
+    check_capture(camera, train)
+    if dbus("loadSequenceQueue", str(queue_path.resolve()), train, "true", queue_name).strip() != "(true,)":
+        raise RuntimeError("Capture refused calibration queue")
+    verify_job(claim)
+    return claim
+
+
+def start_verified(claim):
+    camera, train, _ = claim
+    verify_job(claim)
+    check_capture(camera, train, loaded=True)
+    if value("start", "") != train:
+        raise RuntimeError("Capture did not start on expected train")
+
+
+def wait_for_completion(claim, timeout=1800):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = value("getSequenceQueueStatus")
+        if status == "Complete":
+            verify_job(claim)
+            check_capture(*claim[:2])
             return
-
-        if (
-            "aborted" in text
-            or "error" in text
-        ):
-            raise RuntimeError(
-                "Ekos reported capture failure:\n"
-                + result
-            )
-
+        if status not in ("Idle", "Running", "Progress", "Waiting", "Paused", "Suspended"):
+            raise RuntimeError(f"Capture failed or unknown status {status}")
         time.sleep(2)
-
-    raise RuntimeError(
-        "Timed out waiting for flat capture."
-    )
+    raise RuntimeError("Capture timeout. Inspect active queue before retry.")
 
 
 def verify_batch(directory, count, started, geometry, session, profile, dark, exposure=None):
@@ -1330,6 +1378,11 @@ def main():
     )
 
     args = parser.parse_args()
+    with fc.capture_lock():
+        execute(args)
+
+
+def execute(args):
 
     config = load_json(CONFIG)
 
@@ -1512,6 +1565,7 @@ def main():
             print("Cancelled.")
             return
 
+    check_capture(camera, TRAIN)
     # For a manual-filter system this pauses until the
     # user changes/confirms the requested filter in INDI.
     wait_for_manual_filter(
@@ -1542,23 +1596,16 @@ def main():
     light_on()
 
     try:
-        load_queue(
+        claim = load_queue(
             PROBE_QUEUE,
             "FlatProbe",
+            camera,
         )
 
         probe_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
-
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
+        start_verified(claim)
+        wait_for_completion(claim)
 
         probe_file, exposure = (
             read_probe_result(
@@ -1598,23 +1645,16 @@ def main():
             f"Output:   {flat_dir}"
         )
 
-        load_queue(
+        claim = load_queue(
             EXEC_QUEUE,
             "FlatProduction",
+            camera,
         )
 
         flat_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
-
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
+        start_verified(claim)
+        wait_for_completion(claim)
 
         flat_files = verify_new_flats(
             geometry,
@@ -1669,23 +1709,16 @@ def main():
         # Panel must remain off for dark-flats.
         light_off()
 
-        load_queue(
+        claim = load_queue(
             DARKFLAT_QUEUE,
             "DarkFlatProduction",
+            camera,
         )
 
         dark_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
-
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
+        start_verified(claim)
+        wait_for_completion(claim)
 
         darkflat_files = verify_new_darkflats(
             geometry,
