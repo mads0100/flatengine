@@ -458,7 +458,7 @@ def validate_and_stamp(paths, geometry, session, profile, dark, exposure=None):
     for path, identity in zip(paths, stamps):
         with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+b") as stream:
             st = os.fstat(stream.fileno())
-            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != identity:
+            if st.st_nlink != 1 or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != identity:
                 raise RuntimeError(f"File changed during verification: {path}")
             with fits.open(stream, mode="update", memmap=False) as hdus:
                 hdus[0].header["SESSION"] = (session, "Observing-night session identifier")

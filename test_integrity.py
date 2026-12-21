@@ -1,5 +1,6 @@
 """Exercise production validators with disposable FITS and actual manifest paths."""
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -49,6 +50,25 @@ class Products(unittest.TestCase):
 
 
 class Integrity(Products):
+    def test_added_hardlink_before_session_stamp(self):
+        paths = list(map(Path, self.data['flats']))
+        for path in paths:
+            fits.delval(path, 'SESSION')
+        alias = self.base / 'other.fits'
+        original = fc.check_product
+
+        def link_after_check(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == paths[-1]:
+                os.link(paths[0], alias)
+            return result
+
+        with patch.object(fc, 'check_product', link_after_check):
+            with self.assertRaises(RuntimeError):
+                fc.validate_and_stamp(paths, self.geo, '20990101', 'R', False)
+        self.assertTrue(alias.samefile(paths[0]))
+        self.assertNotIn('SESSION', fits.getheader(alias))
+
     def test_valid(self):
         self.assertTrue(self.check())
 
