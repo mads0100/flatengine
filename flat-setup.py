@@ -424,6 +424,29 @@ def main():
         ] = False
 
     else:
+        panel = config["panel"]
+        panel.pop("device", None)
+        panel["target_adu"] = ask_int("Target median in stored FITS ADU", panel.get("target_adu", 30000), 1)
+        panel["dark_max_adu"] = ask_float(
+            "Maximum covered-frame tile median in stored ADU (measure first, 0 disables assisted runs)",
+            panel.get("dark_max_adu", 0), minimum=0)
+        panel["temperature_tolerance_c"] = ask_float(
+            "Maximum flat and dark-flat sensor temperature spread in C",
+            panel.get("temperature_tolerance_c", 1.0), minimum=0)
+        panel["filter_wheel"] = ask_text(
+            "Wheel (auto uses Capture, - for manual/no wheel)",
+            panel.get("filter_wheel", "auto") or "-",
+        )
+        if panel["filter_wheel"] == "-":
+            panel["filter_wheel"] = ""
+        cap = ask_text("Dust cap (auto detects one, exact name requires it, - for none)",
+                       panel.get("cap_device", "auto") or "-")
+        panel["cap_device"] = "" if cap == "-" else cap
+        blackout = ask_text("Verified opaque filter name (- for none)", panel.get("blackout_filter") or "-")
+        panel["blackout_filter"] = "" if blackout == "-" else blackout
+        panel["allow_panel_rotation"] = ask_bool(
+            "Is rotation safe with the panel mounted and cables clear?", False
+        )
         config["panel"]["can_power"] = False
         config["panel"][
             "can_set_brightness"

@@ -63,6 +63,8 @@ def configure_runtime(config):
     Resolve site-specific Ekos/INDI names from configuration
     and ensure runtime directories exist.
     """
+    if config.get("panel", {}).get("mode") == "manual":
+        raise RuntimeError("Use flatengine nightly for attended manual panel calibration.")
     global TRAIN
     global FLAT_DEVICE
 
@@ -520,10 +522,25 @@ def move_rotator_to_light_state(
     print("=" * 72)
 
 
+def request_cover(device, closed):
+    action = "PARK" if closed else "UNPARK"
+    indi_set(f"{device}.CAP_PARK.{action}=On")
+
+
+def cover_confirmed(device, snapshot, closed, require_motor=True):
+    action, position = ("PARK", "Closed") if closed else ("UNPARK", "Open")
+    lines = snapshot.splitlines()
+    if f"{device}.CAP_PARK.{action}=On" not in lines:
+        return False
+    if require_motor or any(line.startswith((f"{device}.Status.Cover=", f"{device}.Status.Motor="))
+                            for line in lines):
+        return (f"{device}.Status.Cover={position}" in lines
+                and f"{device}.Status.Motor=Stopped" in lines)
+    return True
+
+
 def ensure_cover_closed(timeout=30):
-    indi_set(
-        f"{FLAT_DEVICE}.CAP_PARK.PARK=On"
-    )
+    request_cover(FLAT_DEVICE, True)
 
     start = time.time()
 
@@ -532,16 +549,7 @@ def ensure_cover_closed(timeout=30):
             f"{FLAT_DEVICE}.*.*"
         )
 
-        if (
-            f"{FLAT_DEVICE}.CAP_PARK.PARK=On"
-            in snapshot
-            and
-            f"{FLAT_DEVICE}.Status.Cover=Closed"
-            in snapshot
-            and
-            f"{FLAT_DEVICE}.Status.Motor=Stopped"
-            in snapshot
-        ):
+        if cover_confirmed(FLAT_DEVICE, snapshot, True):
             print(
                 "Flip-Flat cover: confirmed closed"
             )

@@ -37,6 +37,11 @@ def main():
     print()
     print("PATHS")
 
+    import json
+    try:
+        manual = json.loads(fc.CONFIG_FILE.read_text()).get("panel", {}).get("mode") == "manual"
+    except (OSError, ValueError):
+        manual = False
     checks = [
         (
             "Config file",
@@ -45,7 +50,7 @@ def main():
         ),
         (
             "Profiles file",
-            fc.PROFILE_FILE.exists(),
+            manual or fc.PROFILE_FILE.exists(),
             str(fc.PROFILE_FILE),
         ),
         (
@@ -128,7 +133,6 @@ def main():
     print("CONFIGURATION")
 
     try:
-        import json
 
         config = json.loads(
             fc.CONFIG_FILE.read_text()
@@ -152,8 +156,8 @@ def main():
 
         check(
             "Flat panel device",
-            bool(panel),
-            str(panel),
+            manual or bool(panel),
+            "manual" if manual else str(panel),
         )
 
         output_root = (
@@ -265,7 +269,7 @@ def main():
                 .get("device")
             )
 
-            if panel:
+            if panel and not manual:
                 panel_seen = (
                     f"{panel}."
                     in result.stdout

@@ -31,7 +31,7 @@ If a different KStars branch is installed, use the actual ref shown by Flatpak. 
 
 The vendor's stable ARM64 and x86-64 libindi package file indexes contain both INDI utilities. The systemd and GLib packages are expected to provide busctl and gdbus. Arch's Qt6 tools package places qdbus under /usr/lib/qt6/bin. The current FlatEngine installer checks for qdbus even though the calibration code uses gdbus; it also relies on busctl, which is not currently checked by the installer.
 
-If a required system tool is missing, report which one. Do not blindly install or replace INDI or KStars packages, change Flatpak permissions, or disable atomic updates. If only Git is missing, download and extract the [repository ZIP](https://github.com/mads0100/flatengine/archive/refs/heads/main.zip) using the desktop file manager and use the extracted repository rather than the clone commands below.
+If a required system tool is missing, report which one. Do not blindly install or replace INDI or KStars packages, change Flatpak permissions, or disable atomic updates. If only Git is missing, download and extract the [experimental beta ZIP](https://github.com/mads0100/flatengine/archive/refs/heads/feature/assisted-calibration.zip) using the desktop file manager and use the extracted repository rather than the clone commands below.
 
 ## 2. Install the Python dependencies locally
 
@@ -62,11 +62,15 @@ Run the commands in order and stop if one fails. Binary-only installation avoids
 
 ## 3. Install FlatEngine and run the offline regression
 
+### Experimental assisted calibration trial
+
+Read the [simulator evidence and limitations](ASSISTED-BETA.md). Use the experimental beta archive supplied for this trial, or fetch the PR branch shown below. Check the revision against the review link. Use a separate test account if you already have a working FlatEngine installation. The installer writes to the current user's FlatEngine directories.
+
 For a new installation:
 
 ~~~bash
 cd "$HOME"
-git clone https://github.com/mads0100/flatengine.git
+git clone --single-branch --branch feature/assisted-calibration https://github.com/mads0100/flatengine.git
 cd flatengine
 git rev-parse HEAD
 
@@ -75,6 +79,7 @@ source "$HOME/.local/share/flatengine/venv/bin/activate"
 
 bash install.sh
 flatengine help
+python -m unittest -v test_assisted
 flatengine regression
 ~~~
 
@@ -101,13 +106,50 @@ source "$HOME/.local/share/flatengine/venv/bin/activate"
 
 In KStars:
 
-1. Start your normal equipment profile and connect the imaging camera, filter wheel (if present), flat panel and rotator (if present).
+1. Connect the imaging camera and any wheel and rotator. For the assisted trial, leave controllable light boxes disconnected. Connect the automated panel only for the Flip-Flat workflow.
 2. Open Optical Trains and record the **exact name** of the imaging train.
 3. Open INDI Control Panel and record the **exact device name** of the flat panel.
-4. Confirm that the panel can be operated safely through its normal INDI driver and that the imaging camera saves local FITS files.
+4. Confirm that the imaging camera saves local FITS files. Check panel placement and any mechanical clearance before using the panel.
 5. Save your existing science capture sequence (.esq) before calibration. FlatEngine stops and clears the current Capture queue when loading its calibration queue. Ensure Scheduler and Capture are both idle; do not run two capture controllers at once.
 
-For this beta, use a controllable panel with verified Flip-Flat-style cap and brightness properties. The setup interface offers other panel modes, but the present calibration and execution code still assumes these controls. A manual panel, fixed panel or different driver is **not yet qualified** simply because its name can be entered.
+### Assisted trial with a tracing tablet
+
+For an LED tracing tablet or similar panel, follow the [assisted setup and recovery instructions](../README.md#assisted-calibration-with-a-manual-panel) instead of the automated panel steps below.
+
+Use the same desktop session as KStars and confirm that Flatpak can access the template, queues and output directory. Select the main Capture train. Disconnect controllable light boxes. A standalone cap can open before placement and close after removal. Secure the telescope and verify clearance before any movement. Save any existing Capture queue before proceeding.
+
+In `flatengine setup`, choose **manual**, set a median target in the camera's stored ADU, enable dark-flats and choose `auto` for Capture wheel and standalone cap discovery. Enter exact device names to require them or `-` for absent devices. Configure a blackout filter only after verifying opacity. Keep rotation with the panel installed disabled unless physically safe. Verify the exposure limits and template Frame. Preview with `flatengine nightly --session YYYYMMDD --dry-run`. Then run without `--dry-run` in the terminal. Stay present to position the panel, adjust brightness if requested and confirm panel removal before automatic darkening or manually confirm light-tight closure. Never schedule assisted runs. Inspect filter, ROI, gain, offset and matching exposure in both sets before using the calibration.
+
+**First trial**
+
+1. Copy one or two representative lights per filter to a separate folder. Set `FLATENGINE_PICTURES` to that folder before setup and every run, pick an empty output root and start with two flats per group. Keep a single fixed orientation. Use the exact science gain, offset, binning and verified Frame. If your driver omits gain or offset in FITS, report the missing field. Do not guess a value.
+2. Take known light-tight reference dark-flats in Ekos at the same settings and intended range of exposure lengths. Use the stored pixel values, since ADC depth and FITS scaling vary. For each reference, check the frame median and the brightest tile median using an 8 by 8 grid. Choose a limit just above normal variation. Never use a generic percentage of the flat signal. A limit of zero keeps acquisition disabled.
+3. Stabilize sensor temperature. Choose an acceptable total spread across the flats and dark-flats. The default is 1 °C. The manifest records the available measurements. Empty lists mean temperature could not be verified.
+4. Select the correct shutter setting in Ekos. Acknowledge **Flat Frame** only with illumination ready and **Dark Exposure** only when light-tight. If using an automatic cap, remove the tablet and clear its path before confirming. No rotator movement is needed for dark-flats.
+5. Check each group's manifest and images. Record the application versions, requested and measured exposures, filter names, dark medians, temperature spread and any extra prompts. If interrupted, confirm Capture is idle and rerun the same session. Keep rejected files for diagnosis. Skip the automated panel learning and Scheduler sections for this trial.
+
+**Measure the limit** with one or more known covered reference files. Replace the example paths. This reads the files without modifying them.
+
+~~~bash
+python - reference1.fits reference2.fits <<'PYTHON'
+import sys
+import numpy as np
+from astropy.io import fits
+
+for path in sys.argv[1:]:
+    data = fits.getdata(path, memmap=False)
+    assert data.ndim == 2 and min(data.shape) >= 8 and np.isfinite(data).all()
+    tiles = [np.median(tile) for row in np.array_split(data, 8)
+             for tile in np.array_split(row, 8, axis=1)]
+    print(path, "frame median", np.median(data), "highest tile median", max(tiles))
+PYTHON
+~~~
+
+If groups have substantially different normal dark levels, test them separately with limits appropriate to each setup. Inspect any unexpectedly bright reference before trusting it. The check can miss faint leaks or small bright areas.
+
+### Automated panel procedure
+
+The remaining panel instructions assume a controllable Flip-Flat with verified cap and brightness properties. Fixed panels remain unqualified.
 
 With the profile connected, inspect the named panel (replace the example name):
 
@@ -215,7 +257,7 @@ The ASI294MM Pro supports different sensor modes and ADC depths. The --bits sett
 
 FlatEngine will attempt to adjust brightness, acquire an ADU probe and learn a brightness/exposure combination. The profile is saved in ~/.config/flatengine/flat-filters.json only after successful calibration. Inspect the resulting probe, verify the filter and camera state, and confirm the panel light is off afterward. If an operation fails, stop, make the equipment safe in Ekos and preserve the log.
 
-Repeat for other filters individually only after the first filter passes. A different camera mode or optical configuration may require relearning. The current code does not explicitly select each slot of a motorized filter wheel; it verifies the resulting FITS FILTER header. For now, manually select the requested filter in Ekos and treat each filter as a separate attended test.
+Repeat for other filters individually only after the first filter passes. A different camera mode or optical configuration may require relearning. The automated panel learning procedure does not explicitly select each slot of a motorized filter wheel; it verifies the resulting FITS FILTER header. For now, manually select the requested filter in Ekos and treat each filter as a separate attended test.
 
 ## 8. Plan and execute a single supervised calibration group
 

@@ -2,7 +2,38 @@
 
 FlatEngine automates nightly astrophotography flat-field calibration around KStars/Ekos and INDI.
 
-It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then captures flats and dark-flats using an automated flat panel.
+It discovers the light frames captured during an observing session, groups them by camera state, filter, binning, gain, offset, and rotator position, then captures flats and dark-flats with an automated Flip-Flat or an operator-positioned panel.
+
+## Assisted calibration with a manual panel (experimental beta)
+
+Use an evenly illuminated panel such as a dimmable LED tracing tablet. Stay at the telescope throughout. The automated Flip-Flat instructions below use a separate mode.
+
+1. Secure the telescope, stabilize the camera temperature and disable competing automation. Use an idle Ekos Capture queue that can be cleared. Select the main Capture train and connect its devices on the same INDI server as FlatEngine. Disconnect controllable light boxes, including combined cap/light devices, because Ekos can activate them when preparing a flat. Use the existing automated workflow for a Flip-Flat.
+2. Run `flatengine setup`. Choose **manual**, specify the exact optical train and enter the target median in stored FITS ADU appropriate to the camera. Keep dark-flats enabled. Set the preferred exposure between the minimum and maximum preferred values. Both limits are enforced in this mode.
+3. Configure each device independently. The live run checks the Capture train, camera, INDI connections and available properties. The dry run only previews files and checkpoints.
+   - **Filters.** Use `auto` for the Capture wheel or enter its exact name to require it. Names must match the science headers. Electronic wheels need FILTER_NAME and FILTER_SLOT. The INDI Manual Filter driver waits for operator selection. Use `-` for no wheel. Confirm any hand changes and verify named filters appear in the flat headers.
+   - **Darkness.** Use `auto` for one standalone CAP_PARK cap, its exact name to require it, or `-` to require no cap. Confirm the device and clearance. It opens before panel placement and closes only after confirmed removal. An optional blackout filter must be explicitly named and physically verified opaque. No filter name implies opacity. Without a cap or configured blackout, cover the telescope yourself.
+   - **Rotation.** Leave `allow_panel_rotation` off unless you have verified clearance for the panel, cables and full motion. By default, one position can be set before placing the panel. Multiple flat positions require explicit permission or separate runs. The active rotator must report mechanical position matching ROTSTEPS. Where ROTATANG is available the KStars angular tolerance also applies.
+4. Set a camera-specific darkness limit and temperature tolerance as described below. Preview the groups, then run from an interactive terminal. Substitute the science session date.
+
+```sh
+flatengine nightly --session 20261220 --dry-run
+flatengine nightly --session 20261220
+```
+
+Position and illuminate the panel once. Type YES when ready. FlatEngine probes each group and requests a brightness adjustment if the exposure limits prevent convergence. After all flats pass, remove the panel once. Confirm clearance for automatic darkening or confirm a light-tight manual cover. Each dark-flat set uses its group's measured production exposure. Respond to any separate Ekos cover prompts. Do not use Scheduler, redirected input, `--yes`, `--force`, or the automated profile learning and execution commands.
+
+**Dark-flat checks.** Dark-flats use the accepted flat exposure and camera settings. FlatEngine leaves the rotator where it is during the dark pass and ignores dark-frame orientation. The group name still identifies the corresponding flats.
+
+- Measure the maximum acceptable median in stored FITS ADU from known light-tight dark-flats taken with the same camera, gain, offset, readout, binning, temperature and exposure range. Include normal spatial variation and a small margin for noise. Set `panel.dark_max_adu` below the flat target. Zero leaves assisted acquisition disabled. Every dark-flat must pass both the full-frame median and each median in an 8 by 8 grid. This screens for broad and localized illumination. Faint leaks and defects smaller than a tile can escape detection. Inspect the images.
+- Set `panel.temperature_tolerance_c` to the maximum allowed spread in degrees Celsius (default 1). Checks use FITS CCD-TEMP and INDI CCD_TEMPERATURE readbacks before and after production batches when available. If neither set has measurements, temperature is unverified. Partial or mismatched readings block completion. Stabilize the sensor before starting.
+- A rejected set stays on disk without a new completion manifest. Correct the conditions before retrying. If verified flats were taken at a different temperature, restore that temperature or reacquire in a new output root.
+
+Use one camera per run. Separate incompatible sets into different science directories with `FLATENGINE_PICTURES`. Verify the template Frame when origin metadata is absent. FlatEngine checks live CCD_FRAME and captured FITS geometry.
+
+**Recovery.** Decline a prompt or press Ctrl-C. Verify Capture has stopped. Check the actual cap, wheel and rotator positions before handling the panel. Cancellation does not command a return move. Rerun the same command with unchanged settings. Under the output root, `<session>/assisted/<group>/` keeps separate attempt directories. A verified `flats.json` checkpoint permits dark-only recovery. A group receives `manifest.json` after both sets pass. The next run rechecks hashes and frame contents. Incomplete sets are retried in fresh directories. Preserve failed attempts for inspection and use a fresh output root if a checkpoint fails verification.
+
+The [beta qualification notes](docs/ASSISTED-BETA.md) cover the disconnected Ekos rehearsal. The [StellarMate guide](docs/STELLARMATE-BETA.md) includes a measurement example. Offline unit tests use synthetic FITS files and simulated device responses. Run `python3 -m unittest -v test_assisted` and `python3 flats-regression.py` from the checkout. Physical operation remains unverified.
 
 ## Known Limitations
 

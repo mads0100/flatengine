@@ -320,6 +320,9 @@ def main():
     )
 
     config = ex.load_json(ex.CONFIG)
+    if config.get("panel", {}).get("mode") == "manual":
+        from flat_assisted import nightly
+        return nightly(ex, config, session, args)
 
     groups = fc.find_session_groups(
         PICTURES,

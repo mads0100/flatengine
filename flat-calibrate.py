@@ -247,6 +247,8 @@ def load_config():
 
 
 def configure_runtime(config):
+    if config.get("panel", {}).get("mode") == "manual":
+        raise RuntimeError("Use flatengine nightly for attended manual panel calibration.")
     global TRAIN
     global FLAT_DEVICE
 
