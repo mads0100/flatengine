@@ -328,8 +328,7 @@ class Assisted:
         for path in paths:
             require(not path.is_symlink() and path.resolve().is_relative_to(directory),
                     "Unexpected output path")
-            with fits.open(path, mode="update", memmap=False) as hdus:
-                hdus[0].header["SESSION"] = self.session
+        fc.validate_and_stamp(paths, geometry, self.session, selected, dark)
         return paths
 
     def sample_temperature(self):
@@ -348,8 +347,7 @@ class Assisted:
             hdr = hdu.header
             fc.require_geometry(hdr, geometry)
             fc.require_clean_edges(hdu)
-            require(str(hdr.get("IMAGETYP", "")).lower().startswith("dark" if dark else "flat"),
-                    f"Incorrect frame type in {path}")
+            fc.require_frame_type(hdr, dark, path)
             expected = self.blackout if dark and self.blackout else key[0]
             require(fc.profile_from_header(hdr) == expected or
                     (dark and fc.profile_from_header(hdr) == "NoFilter"), f"Wrong filter in {path}")

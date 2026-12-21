@@ -1205,105 +1205,20 @@ def wait_for_completion(timeout=1800):
     )
 
 
-def read_probe_result(
-    geometry,
-    probe_dir,
-    started,
-    profile,
-    session,
-):
-    """
-    Locate the probe FITS created by this run, verify its
-    optical state, stamp SESSION, and return (path, exposure).
-    """
-    candidates = []
+def verify_batch(directory, count, started, geometry, session, profile, dark, exposure=None):
+    paths = sorted(directory.glob("*.fits"))
+    if directory.is_symlink() or len(paths) != count:
+        raise RuntimeError(f"Expected exactly {count} new frames in {directory}")
+    if any(p.stat().st_mtime < started - 1 for p in paths):
+        raise RuntimeError(f"Stale calibration files in {directory}")
+    times = fc.validate_and_stamp(paths, geometry, session, profile, dark, exposure)
+    return paths, times
 
-    for path in probe_dir.glob("*.fits"):
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
 
-        if mtime >= started - 1.0:
-            candidates.append(
-                (mtime, path)
-            )
-
-    if not candidates:
-        raise RuntimeError(
-            "Ekos reported the ADU probe complete, but "
-            "no new probe FITS file was found."
-        )
-
-    candidates.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
-
-    probe_file = candidates[0][1]
-
-    with fits.open(
-        probe_file,
-        mode="update",
-        memmap=False
-    ) as hdul:
-        hdr = hdul[0].header
-
-        fc.require_geometry(hdr, geometry)
-        fc.require_clean_edges(hdul[0])
-        actual_filter = hdr.get("FILTER")
-        exposure = hdr.get("EXPTIME")
-
-        if actual_filter is not None:
-            actual_filter = str(
-                actual_filter
-            ).strip()
-
-        valid_filter = (
-            actual_filter == profile
-            or (
-                profile == "NoFilter"
-                and actual_filter in (
-                    None,
-                    "",
-                    "NoFilter",
-                )
-            )
-        )
-
-        if not valid_filter:
-            raise RuntimeError(
-                "PROBE FILTER VERIFICATION FAILED\n"
-                f"Requested profile: {profile}\n"
-                f"Captured FILTER:   {actual_filter!r}\n"
-                f"Probe file:        {probe_file}"
-            )
-
-        if exposure is None:
-            raise RuntimeError(
-                "Probe FITS contains no EXPTIME value."
-            )
-
-        exposure = float(exposure)
-
-        hdr["SESSION"] = (
-            session,
-            "Observing-night session identifier"
-        )
-
-        hdul.flush()
-
-    print(
-        f"Probe verified: {probe_file.name}"
-    )
-    print(
-        f"Probe FILTER:   {actual_filter or 'NoFilter'}"
-    )
-    print(
-        f"Probe exposure: {exposure:.7f} s"
-    )
-
-    return probe_file, exposure
+def read_probe_result(geometry, probe_dir, started, profile, session):
+    paths, times = verify_batch(probe_dir, 1, started, geometry, session, profile, False)
+    print(f"Probe verified: {paths[0].name} ({times[0]:.7f} s)")
+    return paths[0], times[0]
 
 
 def write_run_manifest(
@@ -1365,197 +1280,15 @@ def write_run_manifest(
     )
 
 
-def verify_new_darkflats(
-    geometry,
-    dark_dir,
-    count,
-    started,
-    session,
-    expected_exposure,
-):
-    candidates = []
-
-    for path in dark_dir.glob("*.fits"):
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-
-        if mtime >= started - 1.0:
-            candidates.append(path)
-
-    if len(candidates) < count:
-        raise RuntimeError(
-            f"Expected {count} new dark-flats but found "
-            f"{len(candidates)} in {dark_dir}"
-        )
-
-    bad = []
-
-    for path in candidates:
-        with fits.open(
-            path,
-            mode="update",
-            memmap=False
-        ) as hdul:
-            hdr = hdul[0].header
-
-            fc.require_geometry(hdr, geometry)
-            fc.require_clean_edges(hdul[0])
-            imagetype = str(
-                hdr.get("IMAGETYP", "")
-            )
-
-            exposure = hdr.get("EXPTIME")
-
-            if exposure is None:
-                bad.append(
-                    (
-                        path.name,
-                        "missing EXPTIME"
-                    )
-                )
-                continue
-
-            exposure = float(exposure)
-
-            tolerance = max(
-                0.000001,
-                expected_exposure * 0.00001
-            )
-
-            if "dark" not in imagetype.lower():
-                bad.append(
-                    (
-                        path.name,
-                        f"IMAGETYP={imagetype!r}"
-                    )
-                )
-                continue
-
-            if abs(
-                exposure
-                - expected_exposure
-            ) > tolerance:
-                bad.append(
-                    (
-                        path.name,
-                        (
-                            f"EXPTIME={exposure:.7f}; "
-                            f"expected "
-                            f"{expected_exposure:.7f}"
-                        )
-                    )
-                )
-                continue
-
-            hdr["SESSION"] = (
-                session,
-                "Observing-night session identifier"
-            )
-
-            hdul.flush()
-
-    if bad:
-        raise RuntimeError(
-            "One or more dark-flats failed verification:\n"
-            + "\n".join(
-                f"{name}: {reason}"
-                for name, reason in bad
-            )
-        )
-
-    print(
-        f"Verified {len(candidates)} "
-        "matching dark-flats."
-    )
-
-    return sorted(candidates)
+def verify_new_darkflats(geometry, dark_dir, count, started, session, expected_exposure,
+                         profile=None):
+    return verify_batch(dark_dir, count, started, geometry, session, profile, True,
+                        expected_exposure)[0]
 
 
-def verify_new_flats(
-    geometry,
-    flat_dir,
-    profile,
-    count,
-    started,
-    session,
-):
-    candidates = []
-
-    for path in flat_dir.glob("*.fits"):
-        if path.stat().st_mtime >= started - 1:
-            candidates.append(path)
-
-    if len(candidates) < count:
-        raise RuntimeError(
-            f"Expected {count} new flats but found "
-            f"{len(candidates)} in {flat_dir}"
-        )
-
-    bad = []
-
-    for path in candidates:
-        with fits.open(
-            path,
-            memmap=False
-        ) as hdul:
-            fc.require_geometry(hdul[0].header, geometry)
-            fc.require_clean_edges(hdul[0])
-            actual = hdul[0].header.get(
-                "FILTER"
-            )
-
-        if actual is not None:
-            actual = str(actual).strip()
-
-        valid = (
-            actual == profile
-            or (
-                profile == "NoFilter"
-                and actual in (
-                    None,
-                    "",
-                    "NoFilter",
-                )
-            )
-        )
-
-        if not valid:
-            bad.append(
-                (path.name, actual)
-            )
-            continue
-
-        # Stamp the observing-night session directly
-        # into executor-generated calibration frames.
-        with fits.open(
-            path,
-            mode="update",
-            memmap=False
-        ) as hdul:
-            hdul[0].header["SESSION"] = (
-                session,
-                "Observing-night session identifier"
-            )
-            hdul.flush()
-
-    if bad:
-        raise RuntimeError(
-            "One or more captured flats have "
-            "the wrong FILTER value:\n"
-            + "\n".join(
-                f"{name}: {value!r}"
-                for name, value in bad
-            )
-        )
-
-    print(
-        f"Verified {len(candidates)} "
-        f"new {profile} flats."
-    )
-
-    return sorted(candidates)
+def verify_new_flats(geometry, flat_dir, profile, count, started, session, expected_exposure=None):
+    return verify_batch(flat_dir, count, started, geometry, session, profile, False,
+                        expected_exposure)[0]
 
 
 def main():
@@ -1892,12 +1625,14 @@ def main():
             ],
             flat_started,
             args.session,
+            exposure,
         )
 
     finally:
         light_off()
 
     # ------------------------------------------------------------
+    darkflat_files = []
     # Phase 3: matching dark-flats
     # ------------------------------------------------------------
 
@@ -1961,6 +1696,7 @@ def main():
             dark_started,
             args.session,
             exposure,
+            profile,
         )
 
     group_root = build_group_root(

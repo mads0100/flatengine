@@ -13,7 +13,7 @@ import flat_common as fc
 ROOT = Path(__file__).resolve().parent
 
 
-class Integrity(unittest.TestCase):
+class Products(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -47,6 +47,8 @@ class Integrity(unittest.TestCase):
         self.manifest.write_text(json.dumps(self.data))
         return self.night['manifest_complete'](self.geo, self.manifest, '20990101', 'R', None)
 
+
+class Integrity(Products):
     def test_valid(self):
         self.assertTrue(self.check())
 
@@ -105,3 +107,42 @@ class Integrity(unittest.TestCase):
         second.hardlink_to(first)
         with self.assertRaises(RuntimeError):
             self.check()
+
+
+class Classification(Products):
+    def test_new_flat_set(self):
+        for wrong in ('Light Frame', 'Bias Frame', 'Dark Frame', 'Flat Dark', 'Flatulent', ''):
+            with self.subTest(kind=wrong):
+                files = list(map(Path, self.data['flats']))
+                for p in files:
+                    if 'SESSION' in fits.getheader(p):
+                        fits.delval(p, 'SESSION')
+                fits.setval(files[1], 'IMAGETYP', value=wrong)
+                before = [p.read_bytes() for p in files]
+                with self.assertRaises(RuntimeError):
+                    self.ex['verify_new_flats'](self.geo, files[0].parent, 'R', 2, 0, '20990101')
+                self.assertEqual(before, [p.read_bytes() for p in files])
+
+    def test_dark_substring(self):
+        folder = self.base/'darkflats'
+        fits.setval(folder/'1.fits', 'IMAGETYP', value='not dark')
+        with self.assertRaises(RuntimeError):
+            self.ex['verify_new_darkflats'](self.geo, folder, 2, 0, '20990101', 1.)
+
+    def test_probe_type(self):
+        folder = self.base/'probe'
+        folder.mkdir()
+        self.image(folder/'probe.fits', 'Dark Frame')
+        with self.assertRaises(RuntimeError):
+            self.ex['read_probe_result'](self.geo, folder, 0, 'R', '20990101')
+
+    def test_stale_session(self):
+        fits.setval(self.base/'flats/1.fits', 'SESSION', value='19990101')
+        with self.assertRaises(RuntimeError):
+            self.ex['verify_new_flats'](self.geo, self.base/'flats', 'R', 2, 0, '20990101')
+
+    def test_new_products(self):
+        for p in self.data['flats']:
+            fits.delval(p, 'SESSION')
+        files = self.ex['verify_new_flats'](self.geo, self.base/'flats', 'R', 2, 0, '20990101')
+        self.assertEqual([fits.getval(p, 'SESSION') for p in files], ['20990101']*2)
