@@ -405,3 +405,37 @@ def latest_session(pictures):
         return None
 
     return sorted(sessions)[-1]
+
+
+def check_product(path, geometry, dark, profile, exposure=None, session=None, rotsteps=None):
+    """Read-only validation shared by acquisition and manifest reuse."""
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"Missing or linked product: {path}")
+    try:
+        with fits.open(path, memmap=False) as hdus:
+            hdu = hdus[0]
+            hdr = hdu.header
+            require_geometry(hdr, geometry)
+            info = hdus.fileinfo(0)
+            if path.stat().st_size < info["datLoc"] + info["datSpan"]:
+                raise RuntimeError(f"Truncated product: {path}")
+            kind = " ".join(str(hdr.get("IMAGETYP", "")).casefold().split())
+            allowed = {"dark", "dark frame", "dark flat", "darkflat", "dark flat frame", "darkflat frame"} if dark else {"flat", "flat frame"}
+            if kind not in allowed:
+                raise RuntimeError(f"Wrong IMAGETYP in {path}: {kind!r}")
+            actual = profile_from_header(hdr)
+            if actual != profile and not (dark and actual == "NoFilter"):
+                raise RuntimeError(f"Wrong filter in {path}: {actual}")
+            if session is not None and str(hdr.get("SESSION", "")) != session:
+                raise RuntimeError(f"Wrong session in {path}")
+            if rotsteps is not None and hdr.get("ROTSTEPS") != rotsteps:
+                raise RuntimeError(f"Wrong rotation in {path}")
+            seconds = float(hdr["EXPTIME"])
+            if not math.isfinite(seconds) or seconds <= 0 or (
+                exposure is not None and not math.isclose(seconds, exposure, rel_tol=1e-5, abs_tol=1e-6)
+            ):
+                raise RuntimeError(f"Invalid or mismatched exposure in {path}")
+            require_clean_edges(hdu)
+            return seconds
+    except (KeyError, OSError, ValueError, TypeError, IndexError) as exc:
+        raise RuntimeError(f"Unreadable calibration product: {path}") from exc

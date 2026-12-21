@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import argparse
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 
@@ -93,51 +94,56 @@ def latest_light_session():
     return sorted(set(sessions))[-1]
 
 
-def manifest_complete(
-    geometry,
-    path,
-    session,
-    profile,
-    rotsteps,
-):
+def manifest_complete(geometry, path, session, profile, rotsteps, frames=None):
+    """Only skip a group whose manifest and actual products agree."""
+    if path.is_symlink() or path.parent.is_symlink():
+        raise RuntimeError(f"Linked calibration group or manifest: {path}")
     if not path.exists():
         return False
-
     try:
-        data = json.loads(
-            path.read_text()
-        )
-    except Exception:
-        return False
-
-    if data.get("status") == "complete" and data.get("edge_check") != 1:
-        raise RuntimeError(f"No edge validation recorded in {path}. Review existing files.")
-
-    if data.get("status") == "complete" and data.get("geometry") != geometry:
-        raise RuntimeError(
-            f"Missing or mismatched calibration geometry in {path}. "
-            "Review previous products and use a fresh output root."
-        )
-
-    return (
-        data.get("status") == "complete"
-        and str(data.get("session")) == session
-        and data.get("profile") == profile
-        and (
-            (
-                data.get("rotsteps") is None
-                and rotsteps is None
-            )
-            or (
-                data.get("rotsteps") is not None
-                and rotsteps is not None
-                and abs(
-                    float(data.get("rotsteps"))
-                    - float(rotsteps)
-                ) < 1e-6
-            )
-        )
-    )
+        data = json.loads(path.read_text())
+        if data.get("status") != "complete":
+            return False
+        if frames is None:
+            frames = json.loads(fc.CONFIG_FILE.read_text())["frames"]
+        count = frames["flats_per_group"]
+        seconds = float(data["exposure"])
+        if type(count) is not int or count < 1 or not math.isfinite(seconds) or seconds <= 0:
+            raise RuntimeError(f"Invalid calibration count or exposure: {path}")
+        expected = dict(edge_check=1, geometry=geometry, profile=profile,
+                        camera=geometry["INSTRUME"], gain=geometry["GAIN"], offset=geometry["OFFSET"],
+                        binning={"x": geometry["XBINNING"], "y": geometry["YBINNING"]})
+        recorded = data.get("rotsteps")
+        if (str(data["session"]) != session or any(data.get(k) != v for k, v in expected.items())
+                or (rotsteps is None) != (recorded is None)
+                or (rotsteps is not None and not math.isclose(float(recorded), float(rotsteps),
+                                                               rel_tol=0, abs_tol=1e-6))):
+            raise RuntimeError(f"Calibration identity mismatch: {path}")
+        seen = set()
+        for group, required in (("flats", count), ("darkflats", count if frames["darkflats_enabled"] else 0)):
+            files = data[group]
+            directory = path.parent / group
+            if directory.is_symlink() or not isinstance(files, list) or len(files) != required:
+                raise RuntimeError(f"Invalid directory or product count: {directory}")
+            listed = set()
+            for filename in files:
+                product = Path(filename)
+                if product.parent.resolve() != directory.resolve() or product.is_symlink():
+                    raise RuntimeError(f"Product outside expected directory: {product}")
+                st = product.stat()
+                identity = st.st_dev, st.st_ino
+                if identity in seen:
+                    raise RuntimeError(f"Repeated product: {product}")
+                seen.add(identity)
+                listed.add(product.absolute())
+                fc.check_product(product, geometry, group == "darkflats", profile, seconds, session, rotsteps)
+            actual = {p.absolute() for p in directory.iterdir()
+                      if p.suffix.lower() in (".fit", ".fits", ".fts")} if directory.exists() else set()
+            if listed != actual:
+                raise RuntimeError(f"Unexpected calibration files in {directory}")
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise RuntimeError(f"Invalid calibration manifest or product: {path}") from exc
+    return True
 
 
 def read_manifest_summary(manifest_path):
@@ -376,6 +382,7 @@ def main():
         )
     )
 
+    geometry_by_root = {}
     run_list = []
     skip_list = []
     skipped_summaries = []
@@ -398,14 +405,18 @@ def main():
             / "manifest.json"
         )
 
+        if group_root in geometry_by_root:
+            raise RuntimeError(f"Multiple light groups resolve to {group_root}")
+        geometry_by_root[group_root] = fc.frame_geometry(fits.getheader(lights[0]))
         if (
             not args.force
             and manifest_complete(
-                fc.frame_geometry(fits.getheader(lights[0])),
+                geometry_by_root[group_root],
                 manifest,
                 session,
                 profile,
                 rotsteps,
+                config["frames"],
             )
         ):
             skip_list.append(
@@ -595,6 +606,9 @@ def main():
             / "manifest.json"
         )
 
+        if not manifest_complete(geometry_by_root[group_root], manifest, session,
+                                 profile, rotsteps, config["frames"]):
+            raise RuntimeError(f"Group did not produce a verified manifest: {manifest}")
         summary = read_manifest_summary(
             manifest
         )

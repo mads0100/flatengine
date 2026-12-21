@@ -89,6 +89,7 @@ scripts=(
     flats-execute.py
     flats-nightly.py
     flats-regression.py
+    test_integrity.py
     flat-doctor.py
     session-stamp.py
     session-postcapture.py
