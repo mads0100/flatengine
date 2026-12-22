@@ -50,7 +50,7 @@ The [beta qualification notes](docs/ASSISTED-BETA.md) cover the disconnected Eko
 - Manual filter handling
 - Automatic filter compatibility
 - ADU-targeted flat probing
-- Fixed-exposure production flats
+- Production flats at one exposure and the level of the ADU probe
 - Matching dark-flats
 - Manifest-based completion tracking
 - Safe reruns without duplicate work
@@ -209,7 +209,7 @@ For each required group, FlatEngine:
 4. Closes the flat panel
 5. Sets panel brightness
 6. Runs an ADU probe
-7. Captures fixed-exposure flats
+7. Captures flats at the same ADU target, all with one exposure, and compares their level with the probe
 8. Captures matching dark-flats
 9. Verifies FITS metadata
 10. Writes a completion manifest

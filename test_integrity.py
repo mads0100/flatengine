@@ -168,6 +168,26 @@ class Classification(Products):
         files = self.ex['verify_new_flats'](self.geo, self.base/'flats', 'R', 2, 0, '20990101')
         self.assertEqual([fits.getval(p, 'SESSION') for p in files], ['20990101']*2)
 
+    def test_production_level_and_exposure(self):
+        flats = list(map(Path, self.data['flats']))
+        probe = self.base/'probe.fits'
+        self.image(probe, 'Flat Frame')
+
+        def verify():
+            return self.ex['verify_production_flats'](self.geo, self.base/'flats', 'R', 2, 0, '20990101', probe)
+        self.assertEqual(verify(), (flats, 1.0))
+        for level in (1090, 910):
+            fits.update(flats[1], np.full((32, 32), level, dtype=np.uint16), fits.getheader(flats[1]), 0)
+            verify()
+        for level in (1267, 700):     # 1267 is what a lost panel brightness gave: 41509 for a probe of 32867
+            fits.update(flats[1], np.full((32, 32), level, dtype=np.uint16), fits.getheader(flats[1]), 0)
+            with self.assertRaisesRegex(RuntimeError, 'Flat level'):
+                verify()
+        fits.update(flats[1], np.full((32, 32), 1000, dtype=np.uint16), fits.getheader(flats[1]), 0)
+        fits.setval(flats[1], 'EXPTIME', value=1.2)
+        with self.assertRaisesRegex(RuntimeError, 'different exposures'):
+            verify()
+
 
 class Ownership(unittest.TestCase):
     def setUp(self):
@@ -329,8 +349,11 @@ class NightlyQueues(unittest.TestCase):
         self.accepted(self.ex.PROBE_QUEUE)
 
     def test_flats(self):
-        self.ex.build_production_flat_queue(exposure=1.5, **self.common)
-        self.accepted(self.ex.EXEC_QUEUE)
+        self.ex.build_production_flat_queue(exposure=1.5, profile_data=self.level, **self.common)
+        job = self.accepted(self.ex.EXEC_QUEUE)
+        duration = job.find('Calibration/FlatDuration')
+        self.assertEqual([duration.findtext(k) for k in ('Type', 'Value', 'Tolerance')], ['ADU', '30000', '1500'])
+        self.assertEqual(float(job.findtext('Exposure')), 1.5)
 
     def test_darkflats(self):
         self.ex.build_darkflat_queue(exposure=1.5, **self.common)

@@ -14,6 +14,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+import numpy as np
 from astropy.io import fits
 
 import flat_common as fc
@@ -837,6 +838,16 @@ def set_manual_flat_duration(
     type_node.text = "Manual"
 
 
+def set_adu_flat_duration(job, profile_data, config):
+    """Let Ekos reach the target level, by panel brightness or by exposure."""
+    flat_duration = job.find("./Calibration/FlatDuration")
+    flat_duration.set("dark", "false")
+    flat_duration.find("Type").text = "ADU"
+    flat_duration.find("Value").text = str(profile_data["target_adu"])
+    flat_duration.find("Tolerance").text = str(round(
+        profile_data["target_adu"] * config["flat_target"]["tolerance_fraction"]))
+
+
 def require_unused_group(root):
     if root.is_symlink() or (root.exists() and any(
         item.is_symlink() or not item.is_dir() for item in root.rglob("*")
@@ -975,21 +986,7 @@ def build_probe_queue(
 
     job.find("PlaceholderFormat").text = prefix
 
-    flat_duration = job.find("./Calibration/FlatDuration")
-    flat_duration.set("dark", "false")
-
-    type_node = flat_duration.find("Type")
-    type_node.text = "ADU"
-
-    value_node = flat_duration.find("Value")
-    value_node.text = str(profile_data["target_adu"])
-
-    tolerance = round(
-        profile_data["target_adu"]
-        * config["flat_target"]["tolerance_fraction"]
-    )
-
-    flat_duration.find("Tolerance").text = str(tolerance)
+    set_adu_flat_duration(job, profile_data, config)
 
     tree.write(
         PROBE_QUEUE,
@@ -1009,6 +1006,7 @@ def build_production_flat_queue(
     ybin,
     rotsteps,
     exposure,
+    profile_data,
     config,
     geometry,
 ):
@@ -1062,11 +1060,10 @@ def build_production_flat_queue(
 
     job.find("PlaceholderFormat").text = prefix
 
-    set_manual_flat_duration(
-        job,
-        exposure,
-        dark=False,
-    )
+    # Ekos may reach the level by panel brightness, which it restores after each
+    # job. A fixed exposure would then miss the level that the probe found.
+    job.find("Exposure").text = f"{float(exposure):.7f}"
+    set_adu_flat_duration(job, profile_data, config)
 
     tree.write(
         EXEC_QUEUE,
@@ -1261,6 +1258,24 @@ def verify_batch(directory, count, started, geometry, session, profile, dark, ex
         raise RuntimeError(f"Stale calibration files in {directory}")
     times = fc.validate_and_stamp(paths, geometry, session, profile, dark, exposure)
     return paths, times
+
+
+def median_level(path):
+    return float(np.median(fits.getdata(path, memmap=False)))
+
+
+def verify_production_flats(geometry, flat_dir, profile, count, started, session, probe_file):
+    """The flats must share one exposure and the level of the probe."""
+    paths, times = verify_batch(flat_dir, count, started, geometry, session, profile, False)
+    if len(set(times)) != 1:
+        raise RuntimeError(f"Flats have different exposures: {sorted(set(times))}")
+    probe = median_level(probe_file)
+    for path in paths:
+        level = median_level(path)
+        # Two levels that Ekos accepts at a tolerance of 5% can be 10.5% apart.
+        if abs(level - probe) > 0.12 * probe:
+            raise RuntimeError(f"Flat level {level:.0f} is too far from the probe's {probe:.0f}: {path}")
+    return paths, times[0]
 
 
 def read_probe_result(geometry, probe_dir, started, profile, session):
@@ -1631,12 +1646,13 @@ def execute(args):
             ybin=ybin,
             rotsteps=rotsteps,
             exposure=exposure,
+            profile_data=profile_data,
             config=config,
         )
 
         print()
         print("=" * 72)
-        print("PHASE 2: FIXED-EXPOSURE FLATS")
+        print("PHASE 2: FLATS AT THE TARGET LEVEL")
         print("=" * 72)
         print(
             f"Exposure: {exposure:.7f} s"
@@ -1656,7 +1672,7 @@ def execute(args):
         start_verified(claim)
         wait_for_completion(claim)
 
-        flat_files = verify_new_flats(
+        flat_files, exposure = verify_production_flats(
             geometry,
             flat_dir,
             profile,
@@ -1665,7 +1681,7 @@ def execute(args):
             ],
             flat_started,
             args.session,
-            exposure,
+            probe_file,
         )
 
     finally:
