@@ -4,6 +4,7 @@ import os
 import runpy
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -290,3 +291,47 @@ class Ownership(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.ex.start_verified(claim)
         self.assertEqual(len(self.events), 1)
+
+
+class NightlyQueues(unittest.TestCase):
+    """The shipped template and the three nightly queues against Capture as Ekos behaves."""
+    def setUp(self):
+        Ownership.setUp(self)
+        self.values['getJobPlaceholderFormat'] = None
+        for name, value in [('TEMPLATE', ROOT/'templates/flat-calibration.esq'), ('PROBE_QUEUE', self.root/'probe.esq'),
+                            ('EXEC_QUEUE', self.root/'flat.esq'), ('DARKFLAT_QUEUE', self.root/'dark.esq')]:
+            setattr(self.ex, name, value)
+        self.common = dict(session='20990101', profile='R', gain=80, offset=15, xbin=1, ybin=1, rotsteps=None,
+                           geometry=dict(NAXIS1=32, NAXIS2=32, XBINNING=1, YBINNING=1, XORGSUBF=0, YORGSUBF=0),
+                           config=dict(output=dict(root=str(self.root/'out')), frames=dict(flats_per_group=30),
+                                       flat_target=dict(tolerance_fraction=.05)))
+        self.level = dict(brightness=120, target_adu=30000)
+
+    def bus(self, method, *args):
+        if method == 'loadSequenceQueue':
+            job = ET.parse(args[0]).find('Job')
+            folder, name = job.findtext('FITSDirectory'), job.findtext('PlaceholderFormat')
+            # Camera::previewFilename() adds the separator that is missing between the two.
+            if not folder.endswith('/') and not name.startswith('/'):
+                name = '/' + name
+            self.values.update(getJobFrameType=dict(Dark=2, Flat=3)[job.findtext('Type')], getPicturesDirectory=folder,
+                               getJobImageCount=int(job.findtext('Count')), getJobPlaceholderFormat=name,
+                               getJobExposureDuration=float(job.findtext('Exposure')))
+        return Ownership.bus(self, method, *args)
+
+    def accepted(self, queue):
+        self.values['getJobCount'] = 0
+        self.ex.start_verified(self.ex.load_queue(queue, 'Flat', 'Sim'))
+        return ET.parse(queue).find('Job')
+
+    def test_probe(self):
+        self.ex.build_probe_queue(profile_data=self.level, **self.common)
+        self.accepted(self.ex.PROBE_QUEUE)
+
+    def test_flats(self):
+        self.ex.build_production_flat_queue(exposure=1.5, **self.common)
+        self.accepted(self.ex.EXEC_QUEUE)
+
+    def test_darkflats(self):
+        self.ex.build_darkflat_queue(exposure=1.5, **self.common)
+        self.accepted(self.ex.DARKFLAT_QUEUE)

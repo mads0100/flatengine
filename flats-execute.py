@@ -966,7 +966,7 @@ def build_probe_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
@@ -1053,7 +1053,7 @@ def build_production_flat_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
@@ -1133,7 +1133,7 @@ def build_darkflat_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
