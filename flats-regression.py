@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from astropy.io import fits
+import numpy as np
 
 
 ROOT = Path(__file__).resolve().parent
@@ -68,6 +69,7 @@ def create_sessions(root):
         PYTHONPYCACHEPREFIX=str(root / "cache"),
     )
     defaults = runpy.run_path(str(ROOT / "flat-setup.py"))["DEFAULTS"]
+    defaults["frames"]["flats_per_group"] = 1
     output = root / "Calibration"
     defaults["output"]["root"] = str(output)
     (config / "flat-config.json").write_text(json.dumps(defaults))
@@ -78,14 +80,24 @@ def create_sessions(root):
             INSTRUME="Synthetic", GAIN=80, OFFSET=15,
             XBINNING=1, YBINNING=1, **rotation,
         ))
-        fits.PrimaryHDU(data=[[0, 0], [0, 0]], header=header).writeto(pictures / filename)
+        fits.PrimaryHDU(data=np.full((16, 16), 1000, dtype=np.uint16), header=header).writeto(pictures / filename)
 
     for profile in ("R", "G", "B"):
         light(f"{profile}.fits", COMPLETED_SESSION, profile)
         group = output / COMPLETED_SESSION / profile
         group.mkdir(parents=True)
+        products = {}
+        for phase, kind in (("flats", "Flat Frame"), ("darkflats", "Dark Frame")):
+            (group / phase).mkdir()
+            product = group / phase / "001.fits"
+            with fits.open(pictures / f"{profile}.fits") as hdus:
+                hdus[0].header.update(IMAGETYP=kind, EXPTIME=1.)
+                hdus.writeto(product)
+            products[phase] = [str(product)]
         (group / "manifest.json").write_text(json.dumps({
-            "geometry": {"NAXIS1": 2, "NAXIS2": 2, "XBINNING": 1, "YBINNING": 1,
+            **products, "exposure": 1., "camera": "Synthetic", "gain": 80, "offset": 15,
+            "binning": {"x": 1, "y": 1},
+            "geometry": {"NAXIS1": 16, "NAXIS2": 16, "XBINNING": 1, "YBINNING": 1,
                          "XORGSUBF": None, "YORGSUBF": None,
                          "INSTRUME": "Synthetic", "GAIN": 80, "OFFSET": 15},
             "edge_check": 1, "status": "complete", "session": COMPLETED_SESSION, "profile": profile,
@@ -115,6 +127,7 @@ def main():
         ])
 
         print("PASS: Python syntax")
+        run([sys.executable, "-m", "unittest", "discover", "-s", ROOT, "-p", "test_integrity.py", "-v"])
 
         # ----------------------------------------------------
         # 2. Existing completed session stays idempotent

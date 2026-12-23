@@ -3,6 +3,8 @@
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import defaultdict
+import ast
+import re
 import argparse
 import json
 import math
@@ -12,9 +14,11 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+import numpy as np
 from astropy.io import fits
 
 import flat_common as fc
+import flat_levels
 
 
 CONFIG = fc.CONFIG_FILE
@@ -152,7 +156,7 @@ def discover_kstars_capture_dest():
         if parts and parts[0].startswith(":"):
             candidates.append(parts[0])
 
-    candidates.append("org.kde.kstars")
+    owners = set()
 
     for dest in candidates:
         probe = subprocess.run(
@@ -173,10 +177,13 @@ def discover_kstars_capture_dest():
             probe.returncode == 0
             and CAPTURE_IFACE in probe.stdout
         ):
-            return dest
+            owners.add(dest)
+
+    if len(owners) == 1:
+        return owners.pop()
 
     raise RuntimeError(
-        "Could not find an active Ekos Capture instance."
+        "Expected exactly one Ekos Capture instance."
     )
 
 
@@ -832,6 +839,16 @@ def set_manual_flat_duration(
     type_node.text = "Manual"
 
 
+def set_adu_flat_duration(job, profile_data, config):
+    """Let Ekos reach the target level, by panel brightness or by exposure."""
+    flat_duration = job.find("./Calibration/FlatDuration")
+    flat_duration.set("dark", "false")
+    flat_duration.find("Type").text = "ADU"
+    flat_duration.find("Value").text = str(profile_data["target_adu"])
+    flat_duration.find("Tolerance").text = str(round(
+        profile_data["target_adu"] * config["flat_target"]["tolerance_fraction"]))
+
+
 def require_unused_group(root):
     if root.is_symlink() or (root.exists() and any(
         item.is_symlink() or not item.is_dir() for item in root.rglob("*")
@@ -961,7 +978,7 @@ def build_probe_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
@@ -970,21 +987,7 @@ def build_probe_queue(
 
     job.find("PlaceholderFormat").text = prefix
 
-    flat_duration = job.find("./Calibration/FlatDuration")
-    flat_duration.set("dark", "false")
-
-    type_node = flat_duration.find("Type")
-    type_node.text = "ADU"
-
-    value_node = flat_duration.find("Value")
-    value_node.text = str(profile_data["target_adu"])
-
-    tolerance = round(
-        profile_data["target_adu"]
-        * config["flat_target"]["tolerance_fraction"]
-    )
-
-    flat_duration.find("Tolerance").text = str(tolerance)
+    set_adu_flat_duration(job, profile_data, config)
 
     tree.write(
         PROBE_QUEUE,
@@ -1004,6 +1007,7 @@ def build_production_flat_queue(
     ybin,
     rotsteps,
     exposure,
+    profile_data,
     config,
     geometry,
 ):
@@ -1048,7 +1052,7 @@ def build_production_flat_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
@@ -1057,11 +1061,10 @@ def build_production_flat_queue(
 
     job.find("PlaceholderFormat").text = prefix
 
-    set_manual_flat_duration(
-        job,
-        exposure,
-        dark=False,
-    )
+    # Ekos may reach the level by panel brightness, which it restores after each
+    # job. A fixed exposure would then miss the level that the probe found.
+    job.find("Exposure").text = f"{float(exposure):.7f}"
+    set_adu_flat_duration(job, profile_data, config)
 
     tree.write(
         EXEC_QUEUE,
@@ -1128,7 +1131,7 @@ def build_darkflat_queue(
         rotation_text = f"_R{fmt_number(rotsteps)}"
 
     prefix = (
-        f"{session}_{profile}"
+        f"/{session}_{profile}"
         f"_G{fmt_number(gain)}"
         f"_O{fmt_number(offset)}"
         f"_B{fmt_number(xbin)}x{fmt_number(ybin)}"
@@ -1152,158 +1155,179 @@ def build_darkflat_queue(
     return dark_dir
 
 
-def load_queue(queue_path, queue_name):
-    dbus("stop")
-
-    time.sleep(1)
-
-    dbus(
-        "clearSequenceQueue"
-    )
-
-    result = dbus(
-        "loadSequenceQueue",
-        str(queue_path.resolve()),
-        TRAIN,
-        "false",
-        queue_name,
-    )
-
-    if "true" not in result.lower():
-        raise RuntimeError(
-            f"Ekos refused queue {queue_path}:\n"
-            + result
-        )
+def capture_property(name):
+    reply = run(["gdbus", "call", "--session", "--dest", get_kstars_dest(),
+                 "--object-path", CAPTURE_PATH, "--method",
+                 "org.freedesktop.DBus.Properties.Get", CAPTURE_IFACE, name])
+    match = re.fullmatch(r"\(<(.+)>,\)", reply.strip())
+    if not match:
+        raise RuntimeError(f"Cannot read Capture {name}")
+    return ast.literal_eval(match[1])
 
 
-def wait_for_completion(timeout=1800):
-    start = time.time()
+def value(method, *args):
+    try:
+        (result,) = ast.literal_eval(dbus(method, *args))
+    except (ValueError, SyntaxError, TypeError) as exc:
+        raise RuntimeError(f"Invalid Capture reply for {method}") from exc
+    return result
 
-    while time.time() - start < timeout:
-        result = dbus(
-            "getSequenceQueueStatus"
-        )
 
-        text = result.lower()
+def binding(camera, train):
+    if (not camera or not train or
+            value("findCameraPosition", train, "false") != 0 or
+            value("mainCameraDeviceName") != camera or
+            capture_property("camera") != camera or
+            capture_property("opticalTrain") != train):
+        raise RuntimeError("Capture lead camera or train mismatch")
 
-        if "complete" in text:
+
+def check_capture(camera, train, loaded=False):
+    if value("getSequenceQueueStatus") not in ("Idle", "Complete", "Invalid"):
+        raise RuntimeError("Capture busy or interrupted")
+    if get_kstars_dest() != discover_kstars_capture_dest():
+        raise RuntimeError("Capture service changed")
+    binding(camera, train)
+    key = camera + ".CCD_EXPOSURE._STATE"
+    state = set(indi_get(key).strip().splitlines())
+    status = value("getSequenceQueueStatus")
+    count = value("getJobCount")
+    ready = (status == "Idle" and count == 1) if loaded else (
+        status == "Complete" or (status in ("Idle", "Invalid") and count == 0))
+    if (not ready or value("getActiveJobID") != -1 or
+            state not in ({key+"=Ok"}, {key+"=Idle"})):
+        raise RuntimeError(f"Capture unavailable ({status}, {count} jobs, {state})")
+
+
+def verify_job(claim):
+    camera, train, fields = claim
+    binding(camera, train)
+    for method, expected in fields.items():
+        args = (0,) if method in ("getJobFrameType", "getJobImageCount", "getJobExposureDuration") else ()
+        actual = value(method, *args)
+        if actual != expected:
+            raise RuntimeError(f"Capture {method} expected {expected!r}, got {actual!r}")
+
+
+def load_queue(queue_path, queue_name, camera, train=None):
+    train = train or TRAIN
+    jobs = ET.parse(queue_path).findall("Job")
+    if len(jobs) != 1 or jobs[0].findtext("Type") not in ("Dark", "Flat"):
+        raise RuntimeError("Expected one calibration job")
+    job = jobs[0]
+    fields = dict(getJobCount=1, getJobFrameType=2 if job.findtext("Type") == "Dark" else 3,
+                  getJobImageCount=int(job.findtext("Count")),
+                  getPicturesDirectory=job.findtext("FITSDirectory"),
+                  getJobPlaceholderFormat=job.findtext("PlaceholderFormat"))
+    if job.findtext("Calibration/FlatDuration/Type") != "ADU":
+        fields["getJobExposureDuration"] = float(job.findtext("Exposure"))
+    claim = camera, train, fields
+    check_capture(camera, train)
+    if dbus("loadSequenceQueue", str(queue_path.resolve()), train, "true", queue_name).strip() != "(true,)":
+        raise RuntimeError("Capture refused calibration queue")
+    verify_job(claim)
+    return claim
+
+
+def start_verified(claim):
+    camera, train, _ = claim
+    verify_job(claim)
+    check_capture(camera, train, loaded=True)
+    if value("start", "") != train:
+        raise RuntimeError("Capture did not start on expected train")
+
+
+PANEL_POLL_SECONDS = 10
+
+
+def panel_brightness():
+    """The panel's brightness now, or None. It is only reported, so it never raises and
+    never waits long: the loop that calls it watches the capture."""
+    try:
+        command = fc.indi_command(
+            "indi_getprop", f"{FLAT_DEVICE}.FLAT_LIGHT_INTENSITY.FLAT_LIGHT_INTENSITY_VALUE")
+        command[1:1] = ["-t", "1"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=3)
+        return float(result.stdout.strip().rsplit("=", 1)[1])
+    except (IndexError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def wait_for_completion(claim, timeout=1800, seen=None):
+    """seen, if given, collects each new panel brightness while the job runs: KStars
+    changes it to reach the level and puts the first one back when the job ends."""
+    deadline = time.monotonic() + timeout
+    next_poll = time.monotonic()
+    while time.monotonic() < deadline:
+        status = value("getSequenceQueueStatus")
+        if seen is not None and time.monotonic() >= next_poll:
+            next_poll = time.monotonic() + PANEL_POLL_SECONDS
+            brightness = panel_brightness()
+            if brightness is not None and (not seen or seen[-1] != brightness):
+                seen.append(brightness)
+        if status == "Complete":
+            verify_job(claim)
+            check_capture(*claim[:2])
             return
-
-        if (
-            "aborted" in text
-            or "error" in text
-        ):
-            raise RuntimeError(
-                "Ekos reported capture failure:\n"
-                + result
-            )
-
+        if status not in ("Idle", "Running", "Progress", "Waiting", "Paused", "Suspended"):
+            raise RuntimeError(f"Capture failed or unknown status {status}")
         time.sleep(2)
-
-    raise RuntimeError(
-        "Timed out waiting for flat capture."
-    )
+    raise RuntimeError("Capture timeout. Inspect active queue before retry.")
 
 
-def read_probe_result(
-    geometry,
-    probe_dir,
-    started,
-    profile,
-    session,
-):
-    """
-    Locate the probe FITS created by this run, verify its
-    optical state, stamp SESSION, and return (path, exposure).
-    """
-    candidates = []
+def verify_batch(directory, count, started, geometry, session, profile, dark, exposure=None):
+    paths = sorted(directory.glob("*.fits"))
+    if directory.is_symlink() or len(paths) != count:
+        raise RuntimeError(f"Expected exactly {count} new frames in {directory}")
+    if any(p.stat().st_mtime < started - 1 for p in paths):
+        raise RuntimeError(f"Stale calibration files in {directory}")
+    times = fc.validate_and_stamp(paths, geometry, session, profile, dark, exposure)
+    return paths, times
 
-    for path in probe_dir.glob("*.fits"):
+
+def median_level(path):
+    return float(np.median(fits.getdata(path, memmap=False)))
+
+
+def verify_production_flats(geometry, flat_dir, profile, count, started, session, probe_file):
+    """The flats must share one exposure and the level of the probe."""
+    paths, times = verify_batch(flat_dir, count, started, geometry, session, profile, False)
+    if len(set(times)) != 1:
+        raise RuntimeError(f"Flats have different exposures: {sorted(set(times))}")
+    probe = median_level(probe_file)
+    for path in paths:
+        level = median_level(path)
+        # Two levels that Ekos accepts at a tolerance of 5% can be 10.5% apart.
+        if abs(level - probe) > 0.12 * probe:
+            raise RuntimeError(f"Flat level {level:.0f} is too far from the probe's {probe:.0f}: {path}")
+    return paths, times[0]
+
+
+def read_probe_result(geometry, probe_dir, started, profile, session):
+    paths, times = verify_batch(probe_dir, 1, started, geometry, session, profile, False)
+    print(f"Probe verified: {paths[0].name} ({times[0]:.7f} s)")
+    return paths[0], times[0]
+
+
+def measure_levels(paths, bits, target, tolerance_fraction, label, limits=None):
+    """Measure frames for the report. A frame that cannot be measured is reported, never fatal."""
+    frames, warnings = [], []
+    for number, path in enumerate(paths, 1):
+        name = label if len(paths) == 1 else f"{label} {number}"
         try:
-            mtime = path.stat().st_mtime
-        except OSError:
+            levels = flat_levels.measure(path, bits)
+        except Exception as error:      # the report must not end a run that produced its frames
+            warnings.append(f"{name}: levels not measured: {error}")
             continue
+        frames.append(levels)
+        if target is not None:
+            warnings.extend(flat_levels.judge_frame(levels, target, tolerance_fraction, name, limits))
+    return frames, warnings
 
-        if mtime >= started - 1.0:
-            candidates.append(
-                (mtime, path)
-            )
 
-    if not candidates:
-        raise RuntimeError(
-            "Ekos reported the ADU probe complete, but "
-            "no new probe FITS file was found."
-        )
-
-    candidates.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
-
-    probe_file = candidates[0][1]
-
-    with fits.open(
-        probe_file,
-        mode="update",
-        memmap=False
-    ) as hdul:
-        hdr = hdul[0].header
-
-        fc.require_geometry(hdr, geometry)
-        fc.require_clean_edges(hdul[0])
-        actual_filter = hdr.get("FILTER")
-        exposure = hdr.get("EXPTIME")
-
-        if actual_filter is not None:
-            actual_filter = str(
-                actual_filter
-            ).strip()
-
-        valid_filter = (
-            actual_filter == profile
-            or (
-                profile == "NoFilter"
-                and actual_filter in (
-                    None,
-                    "",
-                    "NoFilter",
-                )
-            )
-        )
-
-        if not valid_filter:
-            raise RuntimeError(
-                "PROBE FILTER VERIFICATION FAILED\n"
-                f"Requested profile: {profile}\n"
-                f"Captured FILTER:   {actual_filter!r}\n"
-                f"Probe file:        {probe_file}"
-            )
-
-        if exposure is None:
-            raise RuntimeError(
-                "Probe FITS contains no EXPTIME value."
-            )
-
-        exposure = float(exposure)
-
-        hdr["SESSION"] = (
-            session,
-            "Observing-night session identifier"
-        )
-
-        hdul.flush()
-
-    print(
-        f"Probe verified: {probe_file.name}"
-    )
-    print(
-        f"Probe FILTER:   {actual_filter or 'NoFilter'}"
-    )
-    print(
-        f"Probe exposure: {exposure:.7f} s"
-    )
-
-    return probe_file, exposure
+def report_warnings(warnings):
+    for warning in warnings:
+        print(f"WARNING: {warning}")
 
 
 def write_run_manifest(
@@ -1321,6 +1345,7 @@ def write_run_manifest(
     exposure,
     flat_files,
     darkflat_files,
+    levels=None,
 ):
     manifest = {
         "edge_check": 1,
@@ -1348,6 +1373,9 @@ def write_run_manifest(
         ],
     }
 
+    if levels is not None:
+        manifest["levels"] = levels
+
     manifest_path = (
         group_root
         / "manifest.json"
@@ -1365,197 +1393,15 @@ def write_run_manifest(
     )
 
 
-def verify_new_darkflats(
-    geometry,
-    dark_dir,
-    count,
-    started,
-    session,
-    expected_exposure,
-):
-    candidates = []
-
-    for path in dark_dir.glob("*.fits"):
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-
-        if mtime >= started - 1.0:
-            candidates.append(path)
-
-    if len(candidates) < count:
-        raise RuntimeError(
-            f"Expected {count} new dark-flats but found "
-            f"{len(candidates)} in {dark_dir}"
-        )
-
-    bad = []
-
-    for path in candidates:
-        with fits.open(
-            path,
-            mode="update",
-            memmap=False
-        ) as hdul:
-            hdr = hdul[0].header
-
-            fc.require_geometry(hdr, geometry)
-            fc.require_clean_edges(hdul[0])
-            imagetype = str(
-                hdr.get("IMAGETYP", "")
-            )
-
-            exposure = hdr.get("EXPTIME")
-
-            if exposure is None:
-                bad.append(
-                    (
-                        path.name,
-                        "missing EXPTIME"
-                    )
-                )
-                continue
-
-            exposure = float(exposure)
-
-            tolerance = max(
-                0.000001,
-                expected_exposure * 0.00001
-            )
-
-            if "dark" not in imagetype.lower():
-                bad.append(
-                    (
-                        path.name,
-                        f"IMAGETYP={imagetype!r}"
-                    )
-                )
-                continue
-
-            if abs(
-                exposure
-                - expected_exposure
-            ) > tolerance:
-                bad.append(
-                    (
-                        path.name,
-                        (
-                            f"EXPTIME={exposure:.7f}; "
-                            f"expected "
-                            f"{expected_exposure:.7f}"
-                        )
-                    )
-                )
-                continue
-
-            hdr["SESSION"] = (
-                session,
-                "Observing-night session identifier"
-            )
-
-            hdul.flush()
-
-    if bad:
-        raise RuntimeError(
-            "One or more dark-flats failed verification:\n"
-            + "\n".join(
-                f"{name}: {reason}"
-                for name, reason in bad
-            )
-        )
-
-    print(
-        f"Verified {len(candidates)} "
-        "matching dark-flats."
-    )
-
-    return sorted(candidates)
+def verify_new_darkflats(geometry, dark_dir, count, started, session, expected_exposure,
+                         profile=None):
+    return verify_batch(dark_dir, count, started, geometry, session, profile, True,
+                        expected_exposure)[0]
 
 
-def verify_new_flats(
-    geometry,
-    flat_dir,
-    profile,
-    count,
-    started,
-    session,
-):
-    candidates = []
-
-    for path in flat_dir.glob("*.fits"):
-        if path.stat().st_mtime >= started - 1:
-            candidates.append(path)
-
-    if len(candidates) < count:
-        raise RuntimeError(
-            f"Expected {count} new flats but found "
-            f"{len(candidates)} in {flat_dir}"
-        )
-
-    bad = []
-
-    for path in candidates:
-        with fits.open(
-            path,
-            memmap=False
-        ) as hdul:
-            fc.require_geometry(hdul[0].header, geometry)
-            fc.require_clean_edges(hdul[0])
-            actual = hdul[0].header.get(
-                "FILTER"
-            )
-
-        if actual is not None:
-            actual = str(actual).strip()
-
-        valid = (
-            actual == profile
-            or (
-                profile == "NoFilter"
-                and actual in (
-                    None,
-                    "",
-                    "NoFilter",
-                )
-            )
-        )
-
-        if not valid:
-            bad.append(
-                (path.name, actual)
-            )
-            continue
-
-        # Stamp the observing-night session directly
-        # into executor-generated calibration frames.
-        with fits.open(
-            path,
-            mode="update",
-            memmap=False
-        ) as hdul:
-            hdul[0].header["SESSION"] = (
-                session,
-                "Observing-night session identifier"
-            )
-            hdul.flush()
-
-    if bad:
-        raise RuntimeError(
-            "One or more captured flats have "
-            "the wrong FILTER value:\n"
-            + "\n".join(
-                f"{name}: {value!r}"
-                for name, value in bad
-            )
-        )
-
-    print(
-        f"Verified {len(candidates)} "
-        f"new {profile} flats."
-    )
-
-    return sorted(candidates)
+def verify_new_flats(geometry, flat_dir, profile, count, started, session, expected_exposure=None):
+    return verify_batch(flat_dir, count, started, geometry, session, profile, False,
+                        expected_exposure)[0]
 
 
 def main():
@@ -1597,6 +1443,11 @@ def main():
     )
 
     args = parser.parse_args()
+    with fc.capture_lock():
+        execute(args)
+
+
+def execute(args):
 
     config = load_json(CONFIG)
 
@@ -1779,6 +1630,7 @@ def main():
             print("Cancelled.")
             return
 
+    check_capture(camera, TRAIN)
     # For a manual-filter system this pauses until the
     # user changes/confirms the requested filter in INDI.
     wait_for_manual_filter(
@@ -1797,6 +1649,14 @@ def main():
         int(profile_data["brightness"])
     )
 
+    # What the level report needs. It only reports: see flat_levels.py.
+    bits = int(profile_data.get("camera_bits", 14))
+    target = float(profile_data["target_adu"])
+    tolerance_fraction = float(config["flat_target"]["tolerance_fraction"])
+    limits = flat_levels.limits(config.get("level_report"))
+    probe_brightness, flat_brightness = [], []
+    probe_levels, flat_levels_found, dark_levels, level_warnings = [], [], [], []
+
     # ------------------------------------------------------------
     # Phase 1: one ADU-controlled probe
     # ------------------------------------------------------------
@@ -1809,23 +1669,16 @@ def main():
     light_on()
 
     try:
-        load_queue(
+        claim = load_queue(
             PROBE_QUEUE,
             "FlatProbe",
+            camera,
         )
 
         probe_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
-
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
+        start_verified(claim)
+        wait_for_completion(claim, seen=probe_brightness)
 
         probe_file, exposure = (
             read_probe_result(
@@ -1836,6 +1689,12 @@ def main():
                 args.session,
             )
         )
+
+        probe_levels, level_warnings = measure_levels(
+            [probe_file], bits, target, tolerance_fraction, "probe", limits)
+        for levels in probe_levels:
+            print(flat_levels.describe(levels, target, "Probe"))
+        report_warnings(level_warnings)
 
         # ------------------------------------------------------------
         # Phase 2: production flats at FIXED probe exposure
@@ -1851,12 +1710,13 @@ def main():
             ybin=ybin,
             rotsteps=rotsteps,
             exposure=exposure,
+            profile_data=profile_data,
             config=config,
         )
 
         print()
         print("=" * 72)
-        print("PHASE 2: FIXED-EXPOSURE FLATS")
+        print("PHASE 2: FLATS AT THE TARGET LEVEL")
         print("=" * 72)
         print(
             f"Exposure: {exposure:.7f} s"
@@ -1865,25 +1725,18 @@ def main():
             f"Output:   {flat_dir}"
         )
 
-        load_queue(
+        claim = load_queue(
             EXEC_QUEUE,
             "FlatProduction",
+            camera,
         )
 
         flat_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
+        start_verified(claim)
+        wait_for_completion(claim, seen=flat_brightness)
 
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
-
-        flat_files = verify_new_flats(
+        flat_files, exposure = verify_production_flats(
             geometry,
             flat_dir,
             profile,
@@ -1892,12 +1745,19 @@ def main():
             ],
             flat_started,
             args.session,
+            probe_file,
         )
+
+        flat_levels_found, warnings = measure_levels(
+            flat_files, bits, target, tolerance_fraction, "flat", limits)
+        level_warnings.extend(warnings)
+        report_warnings(warnings)
 
     finally:
         light_off()
 
     # ------------------------------------------------------------
+    darkflat_files = []
     # Phase 3: matching dark-flats
     # ------------------------------------------------------------
 
@@ -1934,23 +1794,16 @@ def main():
         # Panel must remain off for dark-flats.
         light_off()
 
-        load_queue(
+        claim = load_queue(
             DARKFLAT_QUEUE,
             "DarkFlatProduction",
+            camera,
         )
 
         dark_started = time.time()
 
-        result = dbus(
-            "start",
-            TRAIN
-        )
-
-        print(
-            f"Ekos start: {result}"
-        )
-
-        wait_for_completion()
+        start_verified(claim)
+        wait_for_completion(claim)
 
         darkflat_files = verify_new_darkflats(
             geometry,
@@ -1961,7 +1814,23 @@ def main():
             dark_started,
             args.session,
             exposure,
+            profile,
         )
+
+    if darkflat_files:
+        dark_levels, warnings = measure_levels(
+            darkflat_files, bits, None, tolerance_fraction, "dark flat", limits)
+        level_warnings.extend(warnings)
+        report_warnings(warnings)
+    warnings = flat_levels.judge_set(flat_levels_found, dark_levels, limits)
+    level_warnings.extend(warnings)
+    report_warnings(warnings)
+    if flat_levels_found:
+        numbers = flat_levels.summary(flat_levels_found)
+        print(f"Flats: level {numbers['level_lowest']:.0f} to {numbers['level_highest']:.0f} "
+              f"against target {target:.0f}, brightest colour at the centre up to "
+              f"{numbers['centre_share_highest']:.1%} of full scale")
+    print(f"Level report: {len(level_warnings)} warning(s). Warnings do not stop the run.")
 
     group_root = build_group_root(
         config,
@@ -1987,6 +1856,17 @@ def main():
         exposure=exposure,
         flat_files=flat_files,
         darkflat_files=darkflat_files,
+        levels={
+            "target": target,
+            "tolerance_fraction": tolerance_fraction,
+            "camera_bits": bits,
+            "limits": limits,
+            "probe": probe_levels[0] if probe_levels else None,
+            "flats": flat_levels.summary(flat_levels_found),
+            "darkflats": flat_levels.summary(dark_levels),
+            "panel_brightness_seen": {"probe": probe_brightness, "flats": flat_brightness},
+            "warnings": level_warnings,
+        },
     )
 
     print()

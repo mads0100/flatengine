@@ -1,6 +1,5 @@
 """Attended, two-pass calibration. Keep illumination independent of device control."""
 import ast
-import fcntl
 import hashlib
 import json
 import math
@@ -116,9 +115,7 @@ class Assisted:
         return values[0]
 
     def idle(self):
-        status = ast.literal_eval(self.ex.dbus("getSequenceQueueStatus"))[0]
-        require(status in ("Idle", "Complete", "Aborted", "Error", "Invalid"),
-                f"Capture is not idle ({status})")
+        self.ex.check_capture(self.camera, self.train)
 
     def preflight(self):
         self.idle()
@@ -305,15 +302,9 @@ class Assisted:
         tree.write(queue, encoding="utf-8", xml_declaration=True)
         self.samples = []
         self.sample_temperature()
-        self.ex.dbus("clearSequenceQueue")
-        result = self.ex.dbus("loadSequenceQueue", str(queue), self.train, "false", "FlatCalibration")
-        require("true" in result.lower(), "Ekos refused the calibration queue")
-        try:
-            self.ex.dbus("start", self.train)
-            self.ex.wait_for_completion()
-        except BaseException:
-            self.ex.dbus("stop")
-            raise
+        claim = self.ex.load_queue(queue, "FlatCalibration", self.camera, self.train)
+        self.ex.start_verified(claim)
+        self.ex.wait_for_completion(claim)
         self.preflight()
         if not dark:
             self.position(key)
@@ -328,8 +319,7 @@ class Assisted:
         for path in paths:
             require(not path.is_symlink() and path.resolve().is_relative_to(directory),
                     "Unexpected output path")
-            with fits.open(path, mode="update", memmap=False) as hdus:
-                hdus[0].header["SESSION"] = self.session
+        fc.validate_and_stamp(paths, geometry, self.session, selected, dark)
         return paths
 
     def sample_temperature(self):
@@ -348,8 +338,7 @@ class Assisted:
             hdr = hdu.header
             fc.require_geometry(hdr, geometry)
             fc.require_clean_edges(hdu)
-            require(str(hdr.get("IMAGETYP", "")).lower().startswith("dark" if dark else "flat"),
-                    f"Incorrect frame type in {path}")
+            fc.require_frame_type(hdr, dark, path)
             expected = self.blackout if dark and self.blackout else key[0]
             require(fc.profile_from_header(hdr) == expected or
                     (dark and fc.profile_from_header(hdr) == "NoFilter"), f"Wrong filter in {path}")
@@ -525,6 +514,5 @@ def nightly(ex, config, session, args):
     if args.dry_run:
         return workflow.run(groups, dry=True)
     fc.STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with (fc.STATE_DIR / "assisted.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with fc.capture_lock():
         workflow.run(groups)

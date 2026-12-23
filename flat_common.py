@@ -405,3 +405,93 @@ def latest_session(pictures):
         return None
 
     return sorted(sessions)[-1]
+
+
+def require_frame_type(hdr, dark, path):
+    kind = " ".join(str(hdr.get("IMAGETYP", "")).casefold().split())
+    allowed = {"dark", "dark frame", "dark flat", "darkflat", "dark flat frame", "darkflat frame"} if dark else {"flat", "flat frame"}
+    if kind not in allowed:
+        raise RuntimeError(f"Wrong IMAGETYP in {path}: {kind!r}")
+
+
+def check_product(path, geometry, dark, profile, exposure=None, session=None, rotsteps=None, new=False):
+    """Read-only validation shared by acquisition and manifest reuse."""
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"Missing or linked product: {path}")
+    try:
+        with fits.open(path, memmap=False) as hdus:
+            hdu = hdus[0]
+            hdr = hdu.header
+            require_geometry(hdr, geometry)
+            info = hdus.fileinfo(0)
+            if path.stat().st_size < info["datLoc"] + info["datSpan"]:
+                raise RuntimeError(f"Truncated product: {path}")
+            require_frame_type(hdr, dark, path)
+            actual = profile_from_header(hdr)
+            if profile is not None and actual != profile and not (dark and actual == "NoFilter"):
+                raise RuntimeError(f"Wrong filter in {path}: {actual}")
+            if session is not None and not (new and "SESSION" not in hdr) and str(hdr.get("SESSION")) != session:
+                raise RuntimeError(f"Wrong session in {path}")
+            if rotsteps is not None and hdr.get("ROTSTEPS") != rotsteps:
+                raise RuntimeError(f"Wrong rotation in {path}")
+            seconds = float(hdr["EXPTIME"])
+            if not math.isfinite(seconds) or seconds <= 0 or (
+                exposure is not None and not math.isclose(seconds, exposure, rel_tol=1e-5, abs_tol=1e-6)
+            ):
+                raise RuntimeError(f"Invalid or mismatched exposure in {path}")
+            require_clean_edges(hdu)
+            return seconds
+    except (KeyError, OSError, ValueError, TypeError, IndexError) as exc:
+        raise RuntimeError(f"Unreadable calibration product: {path}") from exc
+
+
+def validate_and_stamp(paths, geometry, session, profile, dark, exposure=None):
+    """Reject an invalid batch before writing any observing-night stamps."""
+    stamps = []
+    times = []
+    for path in paths:
+        st = path.stat()
+        if st.st_nlink != 1:
+            raise RuntimeError(f"Refusing to modify linked image: {path}")
+        stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        times.append(check_product(path, geometry, dark, profile, exposure, session, new=True))
+    for path, identity in zip(paths, stamps):
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+b") as stream:
+            st = os.fstat(stream.fileno())
+            if st.st_nlink != 1 or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != identity:
+                raise RuntimeError(f"File changed during verification: {path}")
+            with fits.open(stream, mode="update", memmap=False) as hdus:
+                hdus[0].header["SESSION"] = (session, "Observing-night session identifier")
+    return times
+
+
+def capture_lock():
+    """Share the existing assisted lock across all Capture writers."""
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = (STATE_DIR / "assisted.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError("FlatEngine Capture already in use") from exc
+    return lock
+
+
+def load_executor():
+    import importlib.util
+    EXECUTOR = Path(__file__).resolve().with_name("flats-execute.py")
+    spec = importlib.util.spec_from_file_location(
+        "flats_execute",
+        EXECUTOR,
+    )
+
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Could not load executor: {EXECUTOR}"
+        )
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module

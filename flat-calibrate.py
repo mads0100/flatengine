@@ -59,79 +59,6 @@ def indi_set(expression):
     return run(fc.indi_command("indi_setprop", expression))
 
 
-KSTARS_DEST = None
-
-
-def discover_kstars_capture_dest():
-    result = run([
-        "busctl",
-        "--user",
-        "list",
-    ])
-
-    candidates = []
-
-    for line in result.splitlines():
-        parts = line.split()
-
-        if not parts:
-            continue
-
-        name = parts[0]
-
-        if name.startswith(":"):
-            candidates.append(name)
-
-    candidates.append("org.kde.kstars")
-
-    for dest in candidates:
-        try:
-            probe = run([
-                "gdbus",
-                "introspect",
-                "--session",
-                "--dest", dest,
-                "--object-path", CAPTURE_PATH,
-            ])
-
-            if CAPTURE_IFACE in probe:
-                return dest
-
-        except Exception:
-            continue
-
-    raise RuntimeError(
-        "Could not find a running KStars instance "
-        "with Ekos Capture available."
-    )
-
-
-def get_kstars_dest():
-    global KSTARS_DEST
-
-    if KSTARS_DEST is None:
-        KSTARS_DEST = discover_kstars_capture_dest()
-        print(
-            f"Using KStars D-Bus destination: {KSTARS_DEST}"
-        )
-
-    return KSTARS_DEST
-
-
-def dbus(method, *args):
-    cmd = [
-        "gdbus", "call",
-        "--session",
-        "--dest", get_kstars_dest(),
-        "--object-path", CAPTURE_PATH,
-        "--method", f"{CAPTURE_IFACE}.{method}",
-    ]
-
-    cmd.extend(str(arg) for arg in args)
-
-    return run(cmd)
-
-
 def quantize_brightness(value):
     value = max(PANEL_MIN, min(PANEL_MAX, value))
 
@@ -462,88 +389,6 @@ def build_flat_queue(
 # Ekos Capture control
 # ---------------------------------------------------------------------
 
-def load_queue(path):
-    dbus(
-        "stop"
-    )
-
-    time.sleep(1)
-
-    dbus(
-        "clearSequenceQueue"
-    )
-
-    time.sleep(1)
-
-    filename = str(path.resolve())
-
-    result = dbus(
-        "loadSequenceQueue",
-        filename,
-        TRAIN,
-        "false",
-        "FlatCalibration",
-    )
-
-    if "true" not in result.lower():
-        raise RuntimeError(
-            f"Ekos refused queue:\n{result}"
-        )
-
-
-def wait_for_job(timeout=180):
-    start = time.time()
-
-    # One generated job.
-    job_id = 0
-
-    while True:
-        if time.time() - start > timeout:
-            raise RuntimeError(
-                "Timed out waiting for flat job."
-            )
-
-        state = dbus(
-            "getJobState",
-            job_id
-        )
-
-        pending = dbus(
-            "getPendingJobCount"
-        )
-
-        print(
-            f"\rEkos job state: {state:<25}",
-            end="",
-            flush=True,
-        )
-
-        # After the final accepted flat,
-        # pending jobs should become zero.
-        if "(0,)" in pending:
-            print()
-            break
-
-        time.sleep(1)
-
-    exposure_text = dbus(
-        "getJobExposureDuration",
-        job_id
-    )
-
-    # Typical gdbus result:
-    # (1.027,)
-    inside = (
-        exposure_text
-        .strip()
-        .lstrip("(")
-        .rstrip(")")
-        .rstrip(",")
-    )
-
-    return float(inside)
-
-
 PROBE_FLAT_DIR = (
     fc.PICTURES
     / "FlatCalibration"
@@ -600,6 +445,7 @@ def verify_probe_filter(
         probe_file,
         memmap=False
     ) as hdul:
+        fc.require_frame_type(hdul[0].header, False, probe_file)
         fc.require_clean_edges(hdul[0])
         actual_filter = hdul[0].header.get(
             "FILTER"
@@ -656,20 +502,11 @@ def run_flat_probe(
 ):
     import time
 
-    load_queue(queue)
-
+    claim = executor.load_queue(queue, "FlatCalibration", camera, TRAIN)
     probe_started = time.time()
-
-    result = dbus(
-        "start",
-        TRAIN
-    )
-
-    print(
-        f"Ekos start: {result}"
-    )
-
-    exposure = wait_for_job()
+    executor.start_verified(claim)
+    executor.wait_for_completion(claim, timeout=180)
+    exposure = float(executor.value("getJobExposureDuration", 0))
 
     probe_file = find_probe_file_after(
         probe_started
@@ -987,7 +824,12 @@ def main():
 
     args = parser.parse_args()
 
-    calibrate(args)
+    global executor, camera
+    with fc.capture_lock():
+        executor = fc.load_executor()
+        camera = executor.capture_property("camera")
+        executor.check_capture(camera, TRAIN)
+        calibrate(args)
 
 
 if __name__ == "__main__":

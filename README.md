@@ -50,7 +50,7 @@ The [beta qualification notes](docs/ASSISTED-BETA.md) cover the disconnected Eko
 - Manual filter handling
 - Automatic filter compatibility
 - ADU-targeted flat probing
-- Fixed-exposure production flats
+- Production flats at one exposure and the level of the ADU probe
 - Matching dark-flats
 - Manifest-based completion tracking
 - Safe reruns without duplicate work
@@ -209,7 +209,7 @@ For each required group, FlatEngine:
 4. Closes the flat panel
 5. Sets panel brightness
 6. Runs an ADU probe
-7. Captures fixed-exposure flats
+7. Captures flats at the same ADU target, all with one exposure, and compares their level with the probe
 8. Captures matching dark-flats
 9. Verifies FITS metadata
 10. Writes a completion manifest
@@ -546,3 +546,27 @@ FlatEngine currently supports:
 - diagnostics
 - regression testing
 
+
+## Level report
+
+After the probe, the flats and the dark flats, a run reads the raw colour cells of each frame and prints the
+level, how high the brightest colour stands at the frame centre, and its 99.9th percentile, as shares of the
+camera's full scale. It warns when a value is outside a limit. Warnings never stop a run. The numbers, the
+warnings and each panel brightness seen while the jobs ran are written to `manifest.json` under `levels`.
+
+Why it exists: KStars controls a flat by the average of the three colours after colour conversion. With a light
+source that is stronger in one colour, that colour stands much higher in the raw frame than the controlled value
+says, and can come close to the limit while KStars reports the target as reached.
+
+The level equals what KStars measures only while KStars converts colour frames (FITS setting "auto debayer", on by
+default on most machines). With that off, KStars compares the raw mean with the target and the level warning does
+not apply.
+
+The limits can be changed in `flat-config.json`. All are shares between 0 and 1; these are the defaults:
+
+    "level_report": {
+        "centre_limit": 0.85,
+        "percentile_limit": 0.90,
+        "spread_limit": 0.05,
+        "near_limit_margin": 0.00001
+    }
