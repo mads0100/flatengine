@@ -546,3 +546,27 @@ FlatEngine currently supports:
 - diagnostics
 - regression testing
 
+
+## Level report
+
+After the probe, the flats and the dark flats, a run reads the raw colour cells of each frame and prints the
+level, how high the brightest colour stands at the frame centre, and its 99.9th percentile, as shares of the
+camera's full scale. It warns when a value is outside a limit. Warnings never stop a run. The numbers, the
+warnings and each panel brightness seen while the jobs ran are written to `manifest.json` under `levels`.
+
+Why it exists: KStars controls a flat by the average of the three colours after colour conversion. With a light
+source that is stronger in one colour, that colour stands much higher in the raw frame than the controlled value
+says, and can come close to the limit while KStars reports the target as reached.
+
+The level equals what KStars measures only while KStars converts colour frames (FITS setting "auto debayer", on by
+default on most machines). With that off, KStars compares the raw mean with the target and the level warning does
+not apply.
+
+The limits can be changed in `flat-config.json`. All are shares between 0 and 1; these are the defaults:
+
+    "level_report": {
+        "centre_limit": 0.85,
+        "percentile_limit": 0.90,
+        "spread_limit": 0.05,
+        "near_limit_margin": 0.00001
+    }

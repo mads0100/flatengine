@@ -18,6 +18,7 @@ import numpy as np
 from astropy.io import fits
 
 import flat_common as fc
+import flat_levels
 
 
 CONFIG = fc.CONFIG_FILE
@@ -1236,10 +1237,34 @@ def start_verified(claim):
         raise RuntimeError("Capture did not start on expected train")
 
 
-def wait_for_completion(claim, timeout=1800):
+PANEL_POLL_SECONDS = 10
+
+
+def panel_brightness():
+    """The panel's brightness now, or None. It is only reported, so it never raises and
+    never waits long: the loop that calls it watches the capture."""
+    try:
+        command = fc.indi_command(
+            "indi_getprop", f"{FLAT_DEVICE}.FLAT_LIGHT_INTENSITY.FLAT_LIGHT_INTENSITY_VALUE")
+        command[1:1] = ["-t", "1"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=3)
+        return float(result.stdout.strip().rsplit("=", 1)[1])
+    except (IndexError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def wait_for_completion(claim, timeout=1800, seen=None):
+    """seen, if given, collects each new panel brightness while the job runs: KStars
+    changes it to reach the level and puts the first one back when the job ends."""
     deadline = time.monotonic() + timeout
+    next_poll = time.monotonic()
     while time.monotonic() < deadline:
         status = value("getSequenceQueueStatus")
+        if seen is not None and time.monotonic() >= next_poll:
+            next_poll = time.monotonic() + PANEL_POLL_SECONDS
+            brightness = panel_brightness()
+            if brightness is not None and (not seen or seen[-1] != brightness):
+                seen.append(brightness)
         if status == "Complete":
             verify_job(claim)
             check_capture(*claim[:2])
@@ -1284,6 +1309,27 @@ def read_probe_result(geometry, probe_dir, started, profile, session):
     return paths[0], times[0]
 
 
+def measure_levels(paths, bits, target, tolerance_fraction, label, limits=None):
+    """Measure frames for the report. A frame that cannot be measured is reported, never fatal."""
+    frames, warnings = [], []
+    for number, path in enumerate(paths, 1):
+        name = label if len(paths) == 1 else f"{label} {number}"
+        try:
+            levels = flat_levels.measure(path, bits)
+        except Exception as error:      # the report must not end a run that produced its frames
+            warnings.append(f"{name}: levels not measured: {error}")
+            continue
+        frames.append(levels)
+        if target is not None:
+            warnings.extend(flat_levels.judge_frame(levels, target, tolerance_fraction, name, limits))
+    return frames, warnings
+
+
+def report_warnings(warnings):
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+
+
 def write_run_manifest(
     geometry,
     group_root,
@@ -1299,6 +1345,7 @@ def write_run_manifest(
     exposure,
     flat_files,
     darkflat_files,
+    levels=None,
 ):
     manifest = {
         "edge_check": 1,
@@ -1325,6 +1372,9 @@ def write_run_manifest(
             for path in darkflat_files
         ],
     }
+
+    if levels is not None:
+        manifest["levels"] = levels
 
     manifest_path = (
         group_root
@@ -1599,6 +1649,14 @@ def execute(args):
         int(profile_data["brightness"])
     )
 
+    # What the level report needs. It only reports: see flat_levels.py.
+    bits = int(profile_data.get("camera_bits", 14))
+    target = float(profile_data["target_adu"])
+    tolerance_fraction = float(config["flat_target"]["tolerance_fraction"])
+    limits = flat_levels.limits(config.get("level_report"))
+    probe_brightness, flat_brightness = [], []
+    probe_levels, flat_levels_found, dark_levels, level_warnings = [], [], [], []
+
     # ------------------------------------------------------------
     # Phase 1: one ADU-controlled probe
     # ------------------------------------------------------------
@@ -1620,7 +1678,7 @@ def execute(args):
         probe_started = time.time()
 
         start_verified(claim)
-        wait_for_completion(claim)
+        wait_for_completion(claim, seen=probe_brightness)
 
         probe_file, exposure = (
             read_probe_result(
@@ -1631,6 +1689,12 @@ def execute(args):
                 args.session,
             )
         )
+
+        probe_levels, level_warnings = measure_levels(
+            [probe_file], bits, target, tolerance_fraction, "probe", limits)
+        for levels in probe_levels:
+            print(flat_levels.describe(levels, target, "Probe"))
+        report_warnings(level_warnings)
 
         # ------------------------------------------------------------
         # Phase 2: production flats at FIXED probe exposure
@@ -1670,7 +1734,7 @@ def execute(args):
         flat_started = time.time()
 
         start_verified(claim)
-        wait_for_completion(claim)
+        wait_for_completion(claim, seen=flat_brightness)
 
         flat_files, exposure = verify_production_flats(
             geometry,
@@ -1683,6 +1747,11 @@ def execute(args):
             args.session,
             probe_file,
         )
+
+        flat_levels_found, warnings = measure_levels(
+            flat_files, bits, target, tolerance_fraction, "flat", limits)
+        level_warnings.extend(warnings)
+        report_warnings(warnings)
 
     finally:
         light_off()
@@ -1748,6 +1817,21 @@ def execute(args):
             profile,
         )
 
+    if darkflat_files:
+        dark_levels, warnings = measure_levels(
+            darkflat_files, bits, None, tolerance_fraction, "dark flat", limits)
+        level_warnings.extend(warnings)
+        report_warnings(warnings)
+    warnings = flat_levels.judge_set(flat_levels_found, dark_levels, limits)
+    level_warnings.extend(warnings)
+    report_warnings(warnings)
+    if flat_levels_found:
+        numbers = flat_levels.summary(flat_levels_found)
+        print(f"Flats: level {numbers['level_lowest']:.0f} to {numbers['level_highest']:.0f} "
+              f"against target {target:.0f}, brightest colour at the centre up to "
+              f"{numbers['centre_share_highest']:.1%} of full scale")
+    print(f"Level report: {len(level_warnings)} warning(s). Warnings do not stop the run.")
+
     group_root = build_group_root(
         config,
         args.session,
@@ -1772,6 +1856,17 @@ def execute(args):
         exposure=exposure,
         flat_files=flat_files,
         darkflat_files=darkflat_files,
+        levels={
+            "target": target,
+            "tolerance_fraction": tolerance_fraction,
+            "camera_bits": bits,
+            "limits": limits,
+            "probe": probe_levels[0] if probe_levels else None,
+            "flats": flat_levels.summary(flat_levels_found),
+            "darkflats": flat_levels.summary(dark_levels),
+            "panel_brightness_seen": {"probe": probe_brightness, "flats": flat_brightness},
+            "warnings": level_warnings,
+        },
     )
 
     print()
