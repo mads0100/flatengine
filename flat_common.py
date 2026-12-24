@@ -9,6 +9,8 @@ import numpy as np
 from astropy.io import fits
 
 import os
+import shutil
+import tempfile
 
 
 HOME = Path.home()
@@ -460,9 +462,62 @@ def validate_and_stamp(paths, geometry, session, profile, dark, exposure=None):
             st = os.fstat(stream.fileno())
             if st.st_nlink != 1 or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != identity:
                 raise RuntimeError(f"File changed during verification: {path}")
-            with fits.open(stream, mode="update", memmap=False) as hdus:
-                hdus[0].header["SESSION"] = (session, "Observing-night session identifier")
+            stamp_session(stream, path, session)
     return times
+
+
+def header_has_room(header, keyword):
+    """True if the keyword can be set without the header needing another 2880-byte block."""
+    if keyword in header:
+        return True
+    cards = len(header.tostring(sep="", endcard=True, padding=False)) // 80
+    return cards % 36 != 0
+
+
+def stamp_session(stream, path, session):
+    """Write SESSION into the primary header of the open, verified file.
+
+    With room in the header's last block the card is written in place. A full
+    header needs one more block, which moves the image data. astropy can only
+    do that for a file it opened by name, so the longer file is written beside
+    the original and takes its place in one step.
+    """
+    comment = "Observing-night session identifier"
+    stream.seek(0)
+    header = fits.Header.fromfile(stream)
+    data_start = stream.tell()
+    if header_has_room(header, "SESSION"):
+        stream.seek(0)
+        with fits.open(stream, mode="update", memmap=False) as hdus:
+            hdus[0].header["SESSION"] = (session, comment)
+        return
+    header["SESSION"] = (session, comment)
+    block = header.tostring(sep="", endcard=True, padding=True).encode("ascii")
+    opened = os.fstat(stream.fileno())
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".stamp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), opened.st_mode & 0o7777)
+            out.write(block)
+            stream.seek(data_start)
+            shutil.copyfileobj(stream, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+            raise RuntimeError(f"File changed during verification: {path}")
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def capture_lock():

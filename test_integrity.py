@@ -70,6 +70,68 @@ class Integrity(Products):
         self.assertTrue(alias.samefile(paths[0]))
         self.assertNotIn('SESSION', fits.getheader(alias))
 
+    def fill_header(self, path, cards):
+        """Pad the header to the given number of 80-byte cards, END included."""
+        with fits.open(path, mode='update') as hdus:
+            header = hdus[0].header
+            header.remove('SESSION', ignore_missing=True)
+            while len(header.tostring(sep='', endcard=True, padding=False)) // 80 < cards:
+                header[f'PAD{len(header):04d}'] = len(header)
+        self.assertEqual(os.path.getsize(path) % 2880, 0)
+        return fits.getdata(path).copy(), fits.getheader(path).copy()
+
+    def test_stamp_with_any_header_fill(self):
+        # 36 and 72 cards fill the last 2880-byte header block exactly, so the
+        # stamp needs a new block and the image data has to move.
+        paths = list(map(Path, self.data['flats']))
+        for cards in (34, 35, 36, 37, 71, 72, 73):
+            with self.subTest(cards=cards):
+                before = [self.fill_header(p, cards) for p in paths]
+                sizes = [p.stat().st_size for p in paths]
+                modes = [p.stat().st_mode for p in paths]
+                fc.validate_and_stamp(paths, self.geo, '20990101', 'R', False)
+                grown = 2880 if cards % 36 == 0 else 0
+                for path, (data, header), size, mode in zip(paths, before, sizes, modes):
+                    with fits.open(path) as hdus:
+                        hdus.verify('exception')
+                        self.assertEqual(hdus[0].header['SESSION'], '20990101')
+                        np.testing.assert_array_equal(hdus[0].data, data)
+                        for key in header:
+                            self.assertEqual(hdus[0].header[key], header[key])
+                    self.assertEqual(path.stat().st_size, size + grown)
+                    self.assertEqual(path.stat().st_mode, mode)
+                    self.assertEqual(path.stat().st_nlink, 1)
+                self.assertEqual(sorted(p.name for p in paths[0].parent.iterdir()), ['0.fits', '1.fits'])
+                self.assertTrue(self.check())
+
+    def test_full_header_stamp_twice(self):
+        paths = list(map(Path, self.data['flats']))
+        for path in paths:
+            self.fill_header(path, 36)
+        fc.validate_and_stamp(paths, self.geo, '20990101', 'R', False)
+        sizes = [p.stat().st_size for p in paths]
+        fc.validate_and_stamp(paths, self.geo, '20990101', 'R', False)
+        self.assertEqual([p.stat().st_size for p in paths], sizes)
+
+    def test_full_header_swapped_file_is_refused(self):
+        paths = list(map(Path, self.data['flats']))
+        for path in paths:
+            self.fill_header(path, 36)
+        target = paths[0]
+        moved = self.base / 'moved.fits'
+        original = fc.shutil.copyfileobj
+
+        def swap_during_copy(*args, **kwargs):
+            original(*args, **kwargs)
+            os.rename(target, moved)
+            self.image(target, 'Flat Frame')
+
+        with patch.object(fc.shutil, 'copyfileobj', swap_during_copy):
+            with self.assertRaises(RuntimeError):
+                fc.validate_and_stamp(paths, self.geo, '20990101', 'R', False)
+        self.assertNotIn('SESSION', fits.getheader(moved))
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ['0.fits', '1.fits'])
+
     def test_valid(self):
         self.assertTrue(self.check())
 
