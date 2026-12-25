@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 import math
+import re
 
 import numpy as np
 from astropy.io import fits
@@ -394,6 +395,43 @@ def group_rotatang(paths):
     return _circular_mean_degrees(
         values
     )
+
+
+def rotsteps_card_is_rounded(header):
+    """
+    True when ROTSTEPS cannot be trusted as a position.
+
+    INDI 2.2.6 writes the step count as a number with no decimals, which
+    CFITSIO saves as an exponent with one digit: -52462 becomes -5E+04.
+    Below 10 steps the single digit is still exact.
+    """
+    if "ROTSTEPS" not in header:
+        return False
+    text = header.cards["ROTSTEPS"].image[10:].split("/", 1)[0].strip()
+    if not re.fullmatch(r"[+-]?\dE[+-]?\d+", text):
+        return False
+    return abs(float(text)) >= 10
+
+
+def group_rotsteps_rounded(paths):
+    """True when any light of the group carries a rounded ROTSTEPS card."""
+    for path in paths:
+        if rotsteps_card_is_rounded(fits.getheader(path)):
+            return True
+    return False
+
+
+def group_light_angles(paths):
+    """(file name, ROTATANG or None) for every light of the group."""
+    return [
+        (Path(path).name, fits.getheader(path).get("ROTATANG"))
+        for path in paths
+    ]
+
+
+def round_like_card(steps):
+    """The value that the rounded card form keeps of a position."""
+    return float(f"{float(steps):.0E}")
 
 
 def latest_session(pictures):
