@@ -332,10 +332,14 @@ def main():
         )
 
     group_entries = []
+    rounded = set()  # groups whose ROTSTEPS card kept one digit only (INDI 2.2.6)
 
     for key, lights in groups.items():
         profile = key[0]
         rotsteps = key[6]
+
+        if rotsteps is not None and fc.group_rotsteps_rounded(lights):
+            rounded.add((profile, rotsteps))
 
         group_entries.append(
             (
@@ -467,6 +471,8 @@ def main():
                 f"  {index}. {profile}"
                 f"  lights={light_count}"
                 f"  ROTSTEPS={rotation}"
+                + ("  (rounded in the lights: the rotator will not be moved)"
+                   if (profile, rotsteps) in rounded else "")
             )
 
     if skip_list:
