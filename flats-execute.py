@@ -365,12 +365,28 @@ def circular_angle_difference(a, b):
     )
 
 
+# Steps. The rotator counts whole steps, so this means "the same step".
+ROTATOR_STEP_TOLERANCE = 0.5
+
+
 def move_rotator_to_light_state(
     camera,
     rotsteps,
     rotatang,
     timeout=180,
+    rounded=False,
 ):
+    """
+    Put the rotator where the lights were taken, then check the angle.
+
+    No command is sent when the rotator already stands at ROTSTEPS
+    (within ROTATOR_STEP_TOLERANCE steps).
+
+    A rounded ROTSTEPS (see flat_common.rotsteps_card_is_rounded) is never
+    used as a target. The run goes on only if the rotator already agrees
+    with the lights: its position rounds to the same card value and its
+    angle matches ROTATANG within the KStars tolerance. Otherwise it stops.
+    """
     if rotsteps is None:
         print(
             "ROTSTEPS unavailable; rotator move skipped."
@@ -422,42 +438,80 @@ def move_rotator_to_light_state(
             f"{float(rotatang):.6f} deg"
         )
 
-    indi_set(
-        f"{device}.ABS_ROTATOR_POSITION."
-        f"ROTATOR_ABSOLUTE_POSITION={rotsteps}"
+    in_position = (
+        current_steps is not None
+        and abs(current_steps - float(rotsteps)) <= ROTATOR_STEP_TOLERANCE
     )
 
-    started = time.time()
-    state = None
+    if rounded:
+        problem = None
 
-    while time.time() - started <= timeout:
-        state = get_rotator_state(
-            device
-        )
+        if current_steps is None or current_angle is None:
+            problem = "The rotator position or angle cannot be read."
+        elif rotatang is None:
+            problem = "The lights carry no ROTATANG to compare with."
+        elif fc.round_like_card(current_steps) != float(rotsteps):
+            problem = "The rotator position does not round to the saved value."
+        elif circular_angle_difference(current_angle, rotatang) > threshold_arcmin / 60.0:
+            problem = "The rotator angle differs from the lights' ROTATANG."
 
-        current_steps = get_rotator_position(
-            device
-        )
-
-        if state == "Alert":
+        if problem:
             raise RuntimeError(
-                "ROTATOR MOVE FAILED\n"
-                f"Device: {device}\n"
-                f"Target steps: {rotsteps}"
+                "ROTSTEPS IS ROUNDED IN THE LIGHTS; ROTATOR NOT MOVED\n"
+                f"Saved ROTSTEPS:  {rotsteps} (one digit kept by INDI 2.2.6)\n"
+                f"Saved ROTATANG:  {rotatang}\n"
+                f"Current steps:   {current_steps}\n"
+                f"Current angle:   {current_angle}\n"
+                f"{problem}\n"
+                "Set the rotator to the lights' angle by hand, then run again."
             )
 
-        if state != "Busy":
-            break
-
-        time.sleep(0.5)
-
-    else:
-        raise RuntimeError(
-            "ROTATOR MOVE TIMED OUT\n"
-            f"Device: {device}\n"
-            f"Target steps: {rotsteps}\n"
-            f"Last steps: {current_steps}"
+        print(
+            "ROTSTEPS is rounded in the lights. The rotator agrees with "
+            "them; no command sent."
         )
+        state = get_rotator_state(device)
+    elif in_position:
+        print(
+            "Rotator already at the target; no command sent."
+        )
+        state = get_rotator_state(device)
+    else:
+        indi_set(
+            f"{device}.ABS_ROTATOR_POSITION."
+            f"ROTATOR_ABSOLUTE_POSITION={rotsteps}"
+        )
+
+        started = time.time()
+
+        while time.time() - started <= timeout:
+            state = get_rotator_state(
+                device
+            )
+
+            current_steps = get_rotator_position(
+                device
+            )
+
+            if state == "Alert":
+                raise RuntimeError(
+                    "ROTATOR MOVE FAILED\n"
+                    f"Device: {device}\n"
+                    f"Target steps: {rotsteps}"
+                )
+
+            if state != "Busy":
+                break
+
+            time.sleep(0.5)
+
+        else:
+            raise RuntimeError(
+                "ROTATOR MOVE TIMED OUT\n"
+                f"Device: {device}\n"
+                f"Target steps: {rotsteps}\n"
+                f"Last steps: {current_steps}"
+            )
 
     current_angle = get_rotator_angle(
         device
@@ -1538,6 +1592,11 @@ def execute(args):
         lights
     )
 
+    rotsteps_rounded = (
+        rotsteps is not None
+        and fc.group_rotsteps_rounded(lights)
+    )
+
     profile_data = profiles[profile]
 
     print()
@@ -1557,6 +1616,7 @@ def execute(args):
             if rotsteps is not None
             else "ignored"
         )
+        + (" (rounded in the lights; never used as a target)" if rotsteps_rounded else "")
     )
     print(
         "ROTATANG:      "
@@ -1610,6 +1670,7 @@ def execute(args):
             camera,
             rotsteps,
             rotatang,
+            rounded=rotsteps_rounded,
         )
 
         print()
@@ -1641,6 +1702,7 @@ def execute(args):
         camera,
         rotsteps,
         rotatang,
+        rounded=rotsteps_rounded,
     )
 
     ensure_cover_closed()
