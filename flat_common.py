@@ -421,6 +421,14 @@ def group_rotsteps_rounded(paths):
     return False
 
 
+def group_light_angles(paths):
+    """(file name, ROTATANG or None) for every light of the group."""
+    return [
+        (Path(path).name, fits.getheader(path).get("ROTATANG"))
+        for path in paths
+    ]
+
+
 def round_like_card(steps):
     """The value that the rounded card form keeps of a position."""
     return float(f"{float(steps):.0E}")

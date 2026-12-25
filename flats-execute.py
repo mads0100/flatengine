@@ -365,6 +365,20 @@ def circular_angle_difference(a, b):
     )
 
 
+def require_rotator_at_rest(device):
+    state = get_rotator_state(device)
+
+    if state not in ("Idle", "Ok"):
+        raise RuntimeError(
+            "ROTATOR NOT AT REST\n"
+            f"Device: {device}\n"
+            f"State:  {state}\n"
+            "No command was sent."
+        )
+
+    return state
+
+
 # Steps. The rotator counts whole steps, so this means "the same step".
 ROTATOR_STEP_TOLERANCE = 0.5
 
@@ -375,6 +389,7 @@ def move_rotator_to_light_state(
     rotatang,
     timeout=180,
     rounded=False,
+    light_angles=None,
 ):
     """
     Put the rotator where the lights were taken, then check the angle.
@@ -385,7 +400,10 @@ def move_rotator_to_light_state(
     A rounded ROTSTEPS (see flat_common.rotsteps_card_is_rounded) is never
     used as a target. The run goes on only if the rotator already agrees
     with the lights: its position rounds to the same card value and its
-    angle matches ROTATANG within the KStars tolerance. Otherwise it stops.
+    angle matches the ROTATANG of every light (light_angles: file name and
+    angle) within the KStars tolerance. Otherwise it stops.
+
+    A rotator that is not at rest (Idle or Ok) is not in place.
     """
     if rotsteps is None:
         print(
@@ -452,8 +470,21 @@ def move_rotator_to_light_state(
             problem = "The lights carry no ROTATANG to compare with."
         elif fc.round_like_card(current_steps) != float(rotsteps):
             problem = "The rotator position does not round to the saved value."
-        elif circular_angle_difference(current_angle, rotatang) > threshold_arcmin / 60.0:
-            problem = "The rotator angle differs from the lights' ROTATANG."
+        else:
+            # Positions that round alike share one group: every light must agree, not their mean.
+            angles = light_angles if light_angles is not None else [("lights", rotatang)]
+            off = [
+                f"{name} ({'no ROTATANG' if angle is None else angle})"
+                for name, angle in angles
+                if angle is None
+                or circular_angle_difference(current_angle, angle) > threshold_arcmin / 60.0
+            ]
+            if off:
+                problem = (
+                    f"The rotator angle differs from the ROTATANG of {len(off)} of {len(angles)} lights: "
+                    + ", ".join(off[:10])
+                    + (" ..." if len(off) > 10 else "")
+                )
 
         if problem:
             raise RuntimeError(
@@ -470,12 +501,12 @@ def move_rotator_to_light_state(
             "ROTSTEPS is rounded in the lights. The rotator agrees with "
             "them; no command sent."
         )
-        state = get_rotator_state(device)
+        state = require_rotator_at_rest(device)
     elif in_position:
         print(
             "Rotator already at the target; no command sent."
         )
-        state = get_rotator_state(device)
+        state = require_rotator_at_rest(device)
     else:
         indi_set(
             f"{device}.ABS_ROTATOR_POSITION."
@@ -1671,6 +1702,7 @@ def execute(args):
             rotsteps,
             rotatang,
             rounded=rotsteps_rounded,
+            light_angles=fc.group_light_angles(lights) if rotsteps_rounded else None,
         )
 
         print()
@@ -1703,6 +1735,7 @@ def execute(args):
         rotsteps,
         rotatang,
         rounded=rotsteps_rounded,
+        light_angles=fc.group_light_angles(lights) if rotsteps_rounded else None,
     )
 
     ensure_cover_closed()

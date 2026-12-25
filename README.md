@@ -249,7 +249,7 @@ FlatEngine supports the FITS keywords:
 
 No rotator command is sent when the rotator already stands at `ROTSTEPS` (the same step).
 
-INDI 2.2.6 saves `ROTSTEPS` with one digit (-52462 steps becomes `-5E+04`). FlatEngine never uses such a value as a target. The run goes on only if the rotator already agrees with the lights: its position rounds to the saved value and its angle matches `ROTATANG` within the KStars tolerance. Otherwise it stops and asks you to set the rotator by hand.
+INDI 2.2.6 saves `ROTSTEPS` with one digit (-52462 steps becomes `-5E+04`). FlatEngine never uses such a value as a target. The run goes on only if the rotator already agrees with the lights: its position rounds to the saved value and its angle matches the `ROTATANG` of every light within the KStars tolerance, and it is at rest. Otherwise it stops and asks you to set the rotator by hand.
 
 The calibration group identity uses ROTSTEPS, not ROTATANG. This avoids creating duplicate flat groups when the reported angle differs only by tiny floating-point amounts.
 
